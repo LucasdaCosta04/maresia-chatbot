@@ -15,6 +15,7 @@ ARQUIVOS = [
     "resultados_casos.csv",
     "matriz_testes.md",
     "resumo_metricas.json",
+    "metricas_completas.json",
     "matriz_confusao.png",
     "limiar_confianca.csv",
     "limiar_confianca.png",
@@ -146,6 +147,88 @@ def test_sem_modelo_sai_com_codigo_1(tmp_path, capsys):
     assert codigo == 1
     assert "python treinar.py" in capsys.readouterr().out
     assert not (tmp_path / "saida").exists()
+
+
+def _completas(saida):
+    pasta, _ = saida
+    return json.loads((pasta / "metricas_completas.json").read_text(encoding="utf-8"))
+
+
+def test_metricas_completas_por_intencao(saida):
+    dados = _completas(saida)
+    n_frases = len(carregar_dataset()[0])
+    vc = dados["validacao_cruzada"]
+    assert set(vc["por_intencao"]) == {
+        "cardapio_alergenicos", "reserva", "horario_localizacao", "fora_escopo",
+    }
+    for metricas in vc["por_intencao"].values():
+        for chave in ("precisao", "recall", "f1"):
+            assert 0 <= metricas[chave] <= 1
+    assert sum(m["suporte"] for m in vc["por_intencao"].values()) == n_frases
+    matriz = vc["matriz_confusao"]
+    assert matriz["rotulos"] == sorted(vc["por_intencao"])
+    assert sum(map(sum, matriz["valores"])) == n_frases
+    # A diagonal dividida pelo total e a acuracia das previsoes fora do fold.
+    acertos = sum(matriz["valores"][i][i] for i in range(len(matriz["rotulos"])))
+    assert acertos / n_frases == pytest.approx(vc["acuracia_media"], abs=0.02)
+
+
+def test_metricas_completas_bate_com_resumo(saida):
+    _, resumo = saida
+    dados = _completas(saida)
+    assert dados["casos"]["acertos"] == resumo["casos"]["acertos"]
+    assert dados["dataset"] == resumo["dataset"]
+    for chave in ("acuracia_media", "acuracia_desvio", "f1_macro_media", "f1_macro_desvio"):
+        assert dados["validacao_cruzada"][chave] == resumo["validacao_cruzada"][chave]
+
+
+def test_taxas_de_decisao_somam_com_os_casos(saida):
+    pasta, _ = saida
+    taxas = _completas(saida)["taxas_casos"]
+    _, linhas = _ler_csv(pasta / "resultados_casos.csv")
+    assert taxas["total_casos"] == len(linhas) == 34
+    assert sum(taxas["por_tipo"].values()) == 34
+    assert taxas["recusa"]["quantidade"] == taxas["por_tipo"].get("abstencao", 0)
+    assert taxas["nao_entendi"]["quantidade"] == taxas["por_tipo"].get("fallback", 0)
+    assert taxas["encaminhamento_humano"]["quantidade"] == sum(
+        l["encaminhado"] == "sim" for l in linhas
+    )
+
+
+def test_taxas_de_decisao_conta_encaminhamento_pelo_estado():
+    resultados = [
+        {"tipo_obtido": "aceita", "encaminhado": True},  # grupo grande
+        {"tipo_obtido": "encaminhamento", "encaminhado": True},
+        {"tipo_obtido": "abstencao", "encaminhado": False},
+        {"tipo_obtido": "fallback", "encaminhado": False},
+    ]
+    taxas = avaliar.taxas_de_decisao(resultados)
+    assert taxas["encaminhamento_humano"] == {"quantidade": 2, "percentual": 50.0}
+    assert taxas["recusa"] == {"quantidade": 1, "percentual": 25.0}
+    assert taxas["nao_entendi"] == {"quantidade": 1, "percentual": 25.0}
+
+
+def test_toda_falha_tem_causa_e_melhoria(saida):
+    # Falha nova sem entrada em avaliar.ANALISE_FALHAS quebra este teste.
+    dados = _completas(saida)
+    for falha in dados["analise_falhas"]:
+        assert falha["id"] in avaliar.ANALISE_FALHAS, falha["id"]
+        assert falha["causa"] and falha["melhoria"]
+    assert len(dados["melhorias_aplicadas"]) >= 1
+
+
+def test_matriz_testes_tem_analise_e_metricas(saida):
+    pasta, _ = saida
+    texto = (pasta / "matriz_testes.md").read_text(encoding="utf-8")
+    for titulo in (
+        "## Taxas de decisão nos casos",
+        "## Métricas por intenção",
+        "## Análise das falhas",
+        "## Melhorias aplicadas fora dos casos cegos",
+    ):
+        assert titulo in texto
+    for falha in _completas(saida)["analise_falhas"]:
+        assert f"### {falha['id']} " in texto
 
 
 def test_formatar_tabela_usa_virgula_decimal():

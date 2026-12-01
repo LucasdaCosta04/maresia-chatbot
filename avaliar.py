@@ -9,8 +9,9 @@ com semente fixa, entao duas execucoes geram arquivos identicos.
 O avaliador so mede: nao altera casos, dados, modelo nem dialogo.
 
 Saidas em resultados/: resultados_casos.csv, matriz_testes.md,
-resumo_metricas.json, matriz_confusao.png, limiar_confianca.csv/.png,
-comparacao_abordagens.csv/.png e verificacao_vazamento.csv.
+resumo_metricas.json, metricas_completas.json, matriz_confusao.png,
+limiar_confianca.csv/.png, comparacao_abordagens.csv/.png e
+verificacao_vazamento.csv.
 """
 
 import csv
@@ -29,7 +30,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from sklearn.base import clone  # noqa: E402
-from sklearn.model_selection import StratifiedKFold, cross_validate  # noqa: E402
+from sklearn.model_selection import (  # noqa: E402
+    StratifiedKFold,
+    cross_val_predict,
+    cross_validate,
+)
 from sklearn.naive_bayes import MultinomialNB  # noqa: E402
 
 import chatbot.modelo as modelo_mod  # noqa: E402
@@ -41,6 +46,7 @@ from chatbot.config import (  # noqa: E402
     SEMENTE,
 )
 from chatbot.dialogo import EstadoConversa, GerenciadorDialogo, carregar_base  # noqa: E402
+from treinar import metricas_por_intencao  # noqa: E402
 
 _RAIZ = Path(__file__).resolve().parent
 PASTA_RESULTADOS = _RAIZ / "resultados"
@@ -72,6 +78,7 @@ COLUNAS_CASOS = [
     "intencao_obtida",
     "confianca",
     "margem",
+    "encaminhado",
     "passou",
     "motivo_falha",
     "resposta",
@@ -155,6 +162,9 @@ def avaliar_caso(modelo, caso: dict, base: dict | None = None) -> dict:
         "intencao_obtida": resposta.intencao or "",
         "confianca": resposta.confianca,
         "margem": _margem(resposta.probabilidades),
+        # Pelo estado, nao pelo tipo: o 1o turno da reserva que encaminha um
+        # grupo grande sai como "aceita" (ver ANALISE_FALHAS["T32"]).
+        "encaminhado": estado.encaminhado,
         "passou": not motivos,
         "motivo_falha": "; ".join(motivos),
         "resposta": resposta.texto,
@@ -173,6 +183,155 @@ def resumir_por_categoria(resultados: list[dict]) -> dict[str, dict]:
     acertos = Counter(r["categoria"] for r in resultados if r["passou"])
     ordem = list(checar.DISTRIBUICAO) + sorted(set(total) - set(checar.DISTRIBUICAO))
     return {c: {"acertos": acertos[c], "total": total[c]} for c in ordem if total[c]}
+
+
+def _taxa(quantidade: int, total: int) -> dict:
+    return {
+        "quantidade": quantidade,
+        "percentual": round(100 * quantidade / total, 1) if total else 0.0,
+    }
+
+
+def taxas_de_decisao(resultados: list[dict]) -> dict:
+    """Como a Maresia terminou cada caso, em quantidade e percentual.
+
+    - recusa: abstencao (entendeu que o assunto e fora_escopo);
+    - nao_entendi: fallback (nenhuma intencao se destacou);
+    - esclarecimento: perguntou em vez de chutar;
+    - encaminhamento_humano: a conversa foi passada para um atendente,
+      medida por EstadoConversa.encaminhado (inclui o encaminhamento de
+      grupo grande, que sai com tipo "aceita");
+    - por_tipo: contagem bruta de cada tipo de resposta.
+    """
+    total = len(resultados)
+    tipos = Counter(r["tipo_obtido"] for r in resultados)
+    return {
+        "total_casos": total,
+        "recusa": _taxa(tipos["abstencao"], total),
+        "nao_entendi": _taxa(tipos["fallback"], total),
+        "esclarecimento": _taxa(tipos["esclarecimento"], total),
+        "encaminhamento_humano": _taxa(sum(bool(r["encaminhado"]) for r in resultados), total),
+        "por_tipo": {tipo: tipos[tipo] for tipo in sorted(tipos)},
+    }
+
+
+# --- Analise de falhas ----------------------------------------------------------
+# Causa raiz e melhoria de cada falha conhecida dos casos cegos. Os casos de
+# dados/casos_teste.csv nao sao alterados para "passar": a falha fica
+# registrada e a correcao, quando aplicada, vai para o codigo, a base ou o
+# treino. Uma falha nova sem entrada aqui aparece como "sem análise registrada".
+ANALISE_FALHAS = {
+    "T13": {
+        "causa": (
+            "detectar_pedidos_multiplos só conta trechos aceitos pela política normal. "
+            "\"quero dar uma olhada no cardápio\" fica com 0,44 em cardapio_alergenicos, "
+            "logo abaixo do limiar de 0,45, e vira fallback. Sobra uma única intenção "
+            "aceita (reserva, 0,81), a mensagem inteira é aceita como reserva e o pedido "
+            "do cardápio se perde."
+        ),
+        "melhoria": (
+            "Na detecção de pedidos múltiplos, contar também trechos cuja intenção de "
+            "domínio mais provável difere da do outro trecho com margem mínima, mesmo "
+            "abaixo do limiar; ou ampliar o treino com formas de \"ver/dar uma olhada no "
+            "cardápio\" sem copiar o caso."
+        ),
+        "situacao": "proposta",
+    },
+    "T18": {
+        "causa": (
+            "\"delivery\" é tema reservado e nunca aparece no treino. Sem a palavra "
+            "decisiva, o modelo se apoia em \"vocês\" e no bairro \"Campeche\" e dá 0,59 "
+            "para horario_localizacao (fora_escopo 0,13). A intenção é aceita, nenhum "
+            "subtema da base casa e sai uma resposta fixa genérica."
+        ),
+        "melhoria": (
+            "Quando horario_localizacao for aceita sem nenhum subtema reconhecido, pedir "
+            "esclarecimento (ou tratar como fallback) em vez de sortear a resposta fixa; "
+            "se a equipe liberar o tema, registrar na base que o restaurante não faz "
+            "delivery."
+        ),
+        "situacao": "proposta",
+    },
+    "T32": {
+        "causa": (
+            "A regra de negócio funciona: a resposta cita o limite de 10 pessoas, passa o "
+            "contato e marca a conversa como encaminhada. Mas o primeiro turno do fluxo "
+            "de reserva é embrulhado por _tratar_decisao com tipo \"aceita\", então o "
+            "tipo não mostra o encaminhamento."
+        ),
+        "melhoria": (
+            "_iniciar_reserva devolver o tipo \"encaminhamento\" quando a validação "
+            "encaminha, e _tratar_decisao repassá-lo. Enquanto isso, a taxa de "
+            "encaminhamento em metricas_completas.json é medida pelo estado da conversa, "
+            "não pelo tipo."
+        ),
+        "situacao": "proposta",
+    },
+    "T34": {
+        "causa": (
+            "Com MAX_FALHAS_SEGUIDAS = 2, a segunda mensagem incompreensível do contexto "
+            "já encaminha para um atendente e zera o contador. A mensagem do caso é a "
+            "terceira falha e recomeça a contagem (fallback). O caso esperava o "
+            "encaminhamento justamente nela: a expectativa diverge da regra documentada."
+        ),
+        "melhoria": (
+            "Depois de um encaminhamento, novas falhas na mesma conversa repetirem o "
+            "contato do atendente em vez de recomeçar do zero. O caso cego não foi "
+            "alterado para não ajustar o teste ao resultado."
+        ),
+        "situacao": "proposta",
+    },
+}
+
+# Falhas achadas fora dos casos cegos (sondagem manual) e ja corrigidas. Ficam
+# fora da taxa de acerto: os casos cegos continuam sendo a medida principal.
+MELHORIAS_APLICADAS = [
+    {
+        "id": "A1",
+        "mensagem": "qual o horário? / qual o expediente?",
+        "causa": (
+            "O treino tinha várias frases fora_escopo do tipo \"qual o horário do "
+            "banco/cartório/detran…\". Sem o complemento, \"qual o horário?\" ficava mais "
+            "perto delas (fora_escopo 0,59 contra horario_localizacao 0,40) e a Maresia "
+            "recusava a pergunta mais comum do domínio."
+        ),
+        "melhoria": (
+            "Dataset v1.6: +12 frases curtas de horario_localizacao. Testes de ponta a "
+            "ponta em testes/test_integracao.py passam pelo classificador real. "
+            "\"qual o horário do banco hoje?\" continua em fora_escopo."
+        ),
+        "situacao": "aplicada",
+    },
+    {
+        "id": "A2",
+        "mensagem": "como faço pra chegar de ônibus?",
+        "causa": (
+            "\"ônibus\" é tema reservado no treino e a base não tinha transporte público: "
+            "a mensagem caía em fallback."
+        ),
+        "melhoria": (
+            "como_chegar.onibus na base (TICEN → TISAN pela SC-401) e regra "
+            "_consultar_onibus no diálogo (ônibus + destino no restaurante), sem frases "
+            "de ônibus no treino. O caso T22 (ônibus TICEN–UFSC) continua recusado."
+        ),
+        "situacao": "aplicada",
+    },
+]
+
+
+def analisar_falhas(resultados: list[dict]) -> list[dict]:
+    """Falhas dos casos com a causa e a melhoria de ANALISE_FALHAS."""
+    sem_analise = {"causa": "Sem análise registrada.", "melhoria": "-", "situacao": "pendente"}
+    return [
+        {
+            "id": r["id"],
+            "categoria": r["categoria"],
+            "mensagem": r["mensagem"],
+            "motivo_falha": r["motivo_falha"],
+            **ANALISE_FALHAS.get(r["id"], sem_analise),
+        }
+        for r in resultados if not r["passou"]
+    ]
 
 
 # --- Validacao cruzada e abordagens -------------------------------------------
@@ -209,6 +368,14 @@ def abordagens() -> dict:
         "TF-IDF palavras + caracteres + LR (atual)": atual,
         "TF-IDF palavras + MultinomialNB (linha de base)": naive_bayes,
     }
+
+
+def validacao_por_intencao(frases: list[str], intencoes: list[str]) -> dict:
+    """Precisao, recall, F1 e matriz de confusao do modelo atual nos folds de treinar.py."""
+    previstas = cross_val_predict(
+        modelo_mod.construir_pipeline(), frases, intencoes, cv=criar_folds()
+    )
+    return metricas_por_intencao(intencoes, previstas, sorted(set(intencoes)))
 
 
 def comparar_abordagens(frases: list[str], intencoes: list[str]) -> list[dict]:
@@ -292,8 +459,97 @@ def _estilizar_eixos(eixos) -> None:
     eixos.tick_params(colors=_TINTA_SECUNDARIA)
 
 
-def gravar_matriz_testes(caminho: Path, resultados: list[dict], resumo: dict) -> None:
-    """Tabela por categoria, total e lista de falhas em Markdown."""
+def _celula(texto: str) -> str:
+    """Texto seguro para uma celula de tabela Markdown."""
+    return str(texto).replace("|", "\\|")
+
+
+def _decimal(valor: float, casas: int = 3) -> str:
+    return f"{valor:.{casas}f}".replace(".", ",")
+
+
+def _secoes_completas(completas: dict) -> list[str]:
+    """Taxas de decisao, metricas por intencao e analise de falhas em Markdown."""
+    taxas = completas["taxas_casos"]
+    total = taxas["total_casos"]
+    linhas = [
+        "",
+        "## Taxas de decisão nos casos",
+        "",
+        "| Desfecho | Casos | % |",
+        "|---|---|---|",
+    ]
+    for chave, nome in (
+        ("recusa", "Recusa (`abstencao`, fora do escopo)"),
+        ("nao_entendi", "Não entendi (`fallback`)"),
+        ("esclarecimento", "Esclarecimento"),
+        ("encaminhamento_humano", "Encaminhamento humano"),
+    ):
+        linhas.append(
+            f"| {nome} | {taxas[chave]['quantidade']}/{total} "
+            f"| {_pct(taxas[chave]['quantidade'], total)} |"
+        )
+
+    vc = completas["validacao_cruzada"]
+    linhas += [
+        "",
+        f"## Métricas por intenção — validação cruzada ({vc['folds']} folds, "
+        f"{completas['dataset']['n_frases']} frases)",
+        "",
+        f"Acurácia {_decimal(vc['acuracia_media'])} ± {_decimal(vc['acuracia_desvio'])}; "
+        f"F1-macro {_decimal(vc['f1_macro_media'])} ± {_decimal(vc['f1_macro_desvio'])}.",
+        "",
+        "| Intenção | Precisão | Recall | F1 | Suporte |",
+        "|---|---|---|---|---|",
+    ]
+    for intencao, m in vc["por_intencao"].items():
+        linhas.append(
+            f"| {intencao} | {_decimal(m['precisao'])} | {_decimal(m['recall'])} "
+            f"| {_decimal(m['f1'])} | {m['suporte']} |"
+        )
+    rotulos = vc["matriz_confusao"]["rotulos"]
+    linhas += [
+        "",
+        "Matriz de confusão (linhas = intenção real, colunas = prevista):",
+        "",
+        "| real \\ prevista | " + " | ".join(rotulos) + " |",
+        "|---|" + "---|" * len(rotulos),
+    ]
+    for rotulo, valores in zip(rotulos, vc["matriz_confusao"]["valores"]):
+        linhas.append(f"| {rotulo} | " + " | ".join(str(v) for v in valores) + " |")
+
+    linhas += ["", "## Análise das falhas", ""]
+    if not completas["analise_falhas"]:
+        linhas.append("Nenhum caso falhou.")
+    for falha in completas["analise_falhas"]:
+        linhas += [
+            f"### {falha['id']} ({falha['categoria']}) — melhoria {falha['situacao']}",
+            "",
+            f"- **Mensagem:** {falha['mensagem']}",
+            f"- **Resultado:** {falha['motivo_falha']}",
+            f"- **Causa raiz:** {falha['causa']}",
+            f"- **Melhoria:** {falha['melhoria']}",
+            "",
+        ]
+    linhas += ["## Melhorias aplicadas fora dos casos cegos", ""]
+    for item in completas["melhorias_aplicadas"]:
+        linhas += [
+            f"### {item['id']} — \"{item['mensagem']}\"",
+            "",
+            f"- **Causa raiz:** {item['causa']}",
+            f"- **Melhoria aplicada:** {item['melhoria']}",
+            "",
+        ]
+    return linhas
+
+
+def gravar_matriz_testes(caminho: Path, resultados: list[dict], resumo: dict,
+                         completas: dict | None = None) -> None:
+    """Tabela por categoria, total e lista de falhas em Markdown.
+
+    Com `completas` (o conteudo de metricas_completas.json), acrescenta as
+    taxas de decisao, as metricas por intencao e a analise de cada falha.
+    """
     por_categoria = resumo["por_categoria"]
     linhas = [
         "# Matriz de testes — avaliação cega da Maresia",
@@ -324,6 +580,10 @@ def gravar_matriz_testes(caminho: Path, resultados: list[dict], resumo: dict) ->
             linhas.append(f"| {r['id']} | {r['categoria']} | {mensagem} | {motivo} |")
     else:
         linhas.append("Nenhum caso falhou.")
+    if completas is not None:
+        linhas += _secoes_completas(completas)
+    while linhas and not linhas[-1]:
+        linhas.pop()
     caminho.write_text("\n".join(linhas) + "\n", encoding="utf-8", newline="\n")
 
 
@@ -471,13 +731,27 @@ def gerar_resultados(caminho_modelo=ARQUIVO_MODELO, pasta_saida=PASTA_RESULTADOS
         "limiar_confianca": modelo_mod.LIMIAR_CONFIANCA,
         "dataset": {"arquivo": Path(caminho_dataset).name, "n_frases": len(frases)},
     }
+    completas = {
+        "dataset": resumo["dataset"],
+        "data_referencia": resumo["data_referencia"],
+        "limiar_confianca": resumo["limiar_confianca"],
+        "validacao_cruzada": {
+            **resumo["validacao_cruzada"],
+            **validacao_por_intencao(frases, intencoes),
+        },
+        "casos": {**resumo["casos"], "por_categoria": resumo["por_categoria"]},
+        "taxas_casos": taxas_de_decisao(resultados),
+        "analise_falhas": analisar_falhas(resultados),
+        "melhorias_aplicadas": MELHORIAS_APLICADAS,
+    }
 
     _gravar_csv(pasta / "resultados_casos.csv", COLUNAS_CASOS, resultados)
-    gravar_matriz_testes(pasta / "matriz_testes.md", resultados, resumo)
-    (pasta / "resumo_metricas.json").write_text(
-        json.dumps(resumo, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8", newline="\n",
-    )
+    gravar_matriz_testes(pasta / "matriz_testes.md", resultados, resumo, completas)
+    for nome, conteudo in (("resumo_metricas.json", resumo), ("metricas_completas.json", completas)):
+        (pasta / nome).write_text(
+            json.dumps(conteudo, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8", newline="\n",
+        )
     gravar_matriz_confusao(pasta / "matriz_confusao.png", resultados)
     _gravar_csv(pasta / "limiar_confianca.csv", list(limiar[0]), limiar)
     gravar_grafico_limiar(pasta / "limiar_confianca.png", limiar, modelo_mod.LIMIAR_CONFIANCA)
@@ -512,6 +786,15 @@ def main(caminho_modelo=ARQUIVO_MODELO, pasta_saida=PASTA_RESULTADOS) -> int:
         f"Validacao cruzada ({vc['folds']} folds): acuracia "
         f"{vc['acuracia_media']:.3f} ± {vc['acuracia_desvio']:.3f}, "
         f"F1-macro {vc['f1_macro_media']:.3f}".replace(".", ",")
+    )
+    taxas = json.loads((Path(pasta_saida) / "metricas_completas.json").read_text(
+        encoding="utf-8"))["taxas_casos"]
+    total = taxas["total_casos"]
+    print(
+        "Taxas nos casos: recusa "
+        f"{_placar(taxas['recusa']['quantidade'], total)}, nao entendi "
+        f"{_placar(taxas['nao_entendi']['quantidade'], total)}, encaminhamento "
+        f"{_placar(taxas['encaminhamento_humano']['quantidade'], total)}"
     )
     print(f"Resultados gravados em: {pasta_saida}")
     return 0

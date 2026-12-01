@@ -25,6 +25,17 @@ def test_treinar_salva_modelo_e_devolve_metricas(tmp_path):
     assert classificar(modelo, "quero reservar uma mesa").intencao == "reserva"
 
 
+def test_treinar_devolve_metricas_por_intencao(tmp_path):
+    metricas = treinar(caminho_saida=tmp_path / "m.joblib", verbose=False)
+    por_intencao = metricas["por_intencao"]
+    assert set(por_intencao) == {
+        "cardapio_alergenicos", "reserva", "horario_localizacao", "fora_escopo",
+    }
+    assert sum(m["suporte"] for m in por_intencao.values()) == metricas["n_frases"]
+    assert all(0 <= m[k] <= 1 for m in por_intencao.values() for k in ("precisao", "recall", "f1"))
+    assert sum(map(sum, metricas["matriz_confusao"]["valores"])) == metricas["n_frases"]
+
+
 def test_treinar_silencioso_nao_imprime(tmp_path, capsys):
     treinar(caminho_saida=tmp_path / "m.joblib", verbose=False)
     assert capsys.readouterr().out == ""

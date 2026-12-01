@@ -1,7 +1,7 @@
 """Respostas de horario_localizacao sem data, a partir da base de conhecimento.
 
 responder_horario_localizacao identifica o subtema da mensagem (endereco,
-como chegar, estacionamento, aberto agora, horario geral) por palavras-chave gerais sobre o
+como chegar, inclusive de onibus, estacionamento, aberto agora, horario geral) por palavras-chave gerais sobre o
 texto pre-processado e monta a resposta so com dados da base. Sem subtema
 reconhecido devolve None, e o dialogo mantem as respostas_fixas.
 
@@ -30,7 +30,8 @@ SUBTEMAS = {
         r"|(?:fica|e|esta|ficam) (?:perto|longe)|praia|bairro|regiao)\b"
     ),
     "como_chegar": re.compile(
-        r"\b(?:cheg\w*|caminho|carro|aplicativo|app|uber|taxi|bicicleta|bike|a pe|caminhando)\b"
+        r"\b(?:cheg\w*|caminho|carro|aplicativo|app|uber|taxi|bicicleta|bike|a pe|caminhando"
+        r"|onibus|transporte (?:publico|coletivo))\b"
     ),
     "estacionamento": re.compile(r"\b(?:estacion\w*|vagas?)\b"),
     # "e e pago?" depois de "tem estacionamento?" (campo gratuito da base). Com
@@ -60,13 +61,19 @@ MEIOS_TRANSPORTE = {
     "aplicativo": re.compile(r"\b(?:aplicativo|app|uber|taxi)\b"),
     "bicicleta": re.compile(r"\b(?:bicicleta|bike)\b"),
     "a_pe": re.compile(r"\b(?:a pe|caminhando)\b"),
+    "onibus": re.compile(r"\b(?:onibus|transporte (?:publico|coletivo))\b"),
 }
 NOMES_MEIOS = {
     "carro": "De carro",
     "aplicativo": "De aplicativo ou táxi",
     "bicicleta": "De bicicleta",
     "a_pe": "A pé",
+    "onibus": "De ônibus",
 }
+# Meios listados quando a mensagem nao cita nenhum ("como chego ai?"). O
+# onibus fica de fora para a resposta nao ficar longa demais: o roteiro com
+# terminais so aparece quando a pessoa pergunta por ele.
+MEIOS_PADRAO = ("carro", "aplicativo", "bicicleta", "a_pe")
 
 MENSAGENS_CONHECIMENTO = {
     "endereco": "Ficamos na {logradouro}, {numero}, {bairro}, {cidade}/{uf} (CEP {cep}). {referencia}",
@@ -120,9 +127,9 @@ def _endereco(restaurante: dict) -> str:
 
 
 def _como_chegar(texto: str, restaurante: dict) -> str:
-    """Meio de transporte citado na mensagem; sem nenhum citado, todos."""
+    """Meio de transporte citado na mensagem; sem nenhum citado, os MEIOS_PADRAO."""
     meios = [meio for meio, padrao in MEIOS_TRANSPORTE.items() if padrao.search(texto)]
-    meios = meios or list(MEIOS_TRANSPORTE)
+    meios = meios or list(MEIOS_PADRAO)
     return " ".join(
         MENSAGENS_CONHECIMENTO["meio"].format(
             meio=NOMES_MEIOS[meio], texto=restaurante["como_chegar"][meio]

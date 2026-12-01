@@ -1,0 +1,204 @@
+{
+  "analise_falhas": [
+    {
+      "categoria": "ambigua",
+      "causa": "detectar_pedidos_multiplos só conta trechos aceitos pela política normal. \"quero dar uma olhada no cardápio\" fica com 0,44 em cardapio_alergenicos, logo abaixo do limiar de 0,45, e vira fallback. Sobra uma única intenção aceita (reserva, 0,81), a mensagem inteira é aceita como reserva e o pedido do cardápio se perde.",
+      "id": "T13",
+      "melhoria": "Na detecção de pedidos múltiplos, contar também trechos cuja intenção de domínio mais provável difere da do outro trecho com margem mínima, mesmo abaixo do limiar; ou ampliar o treino com formas de \"ver/dar uma olhada no cardápio\" sem copiar o caso.",
+      "mensagem": "quero dar uma olhada no cardápio e já deixar uma mesa garantida pra sexta",
+      "motivo_falha": "tipo: esperado esclarecimento, obtido aceita",
+      "situacao": "proposta"
+    },
+    {
+      "categoria": "fora_escopo",
+      "causa": "\"delivery\" é tema reservado e nunca aparece no treino. Sem a palavra decisiva, o modelo se apoia em \"vocês\" e no bairro \"Campeche\" e dá 0,59 para horario_localizacao (fora_escopo 0,13). A intenção é aceita, nenhum subtema da base casa e sai uma resposta fixa genérica.",
+      "id": "T18",
+      "melhoria": "Quando horario_localizacao for aceita sem nenhum subtema reconhecido, pedir esclarecimento (ou tratar como fallback) em vez de sortear a resposta fixa; se a equipe liberar o tema, registrar na base que o restaurante não faz delivery.",
+      "mensagem": "vocês fazem delivery pro Campeche?",
+      "motivo_falha": "tipo: esperado abstencao|fallback, obtido aceita; intencao: esperada fora_escopo, obtida horario_localizacao",
+      "situacao": "proposta"
+    },
+    {
+      "categoria": "regra_negocio",
+      "causa": "A regra de negócio funciona: a resposta cita o limite de 10 pessoas, passa o contato e marca a conversa como encaminhada. Mas o primeiro turno do fluxo de reserva é embrulhado por _tratar_decisao com tipo \"aceita\", então o tipo não mostra o encaminhamento.",
+      "id": "T32",
+      "melhoria": "_iniciar_reserva devolver o tipo \"encaminhamento\" quando a validação encaminha, e _tratar_decisao repassá-lo. Enquanto isso, a taxa de encaminhamento em metricas_completas.json é medida pelo estado da conversa, não pelo tipo.",
+      "mensagem": "preciso de mesa pra 14 pessoas no sábado às 20h",
+      "motivo_falha": "tipo: esperado reserva|encaminhamento, obtido aceita",
+      "situacao": "proposta"
+    },
+    {
+      "categoria": "encaminhamento",
+      "causa": "Com MAX_FALHAS_SEGUIDAS = 2, a segunda mensagem incompreensível do contexto já encaminha para um atendente e zera o contador. A mensagem do caso é a terceira falha e recomeça a contagem (fallback). O caso esperava o encaminhamento justamente nela: a expectativa diverge da regra documentada.",
+      "id": "T34",
+      "melhoria": "Depois de um encaminhamento, novas falhas na mesma conversa repetirem o contato do atendente em vez de recomeçar do zero. O caso cego não foi alterado para não ajustar o teste ao resultado.",
+      "mensagem": "asdf qwer tyu",
+      "motivo_falha": "tipo: esperado encaminhamento, obtido fallback; texto: falta 'whatsapp'",
+      "situacao": "proposta"
+    }
+  ],
+  "casos": {
+    "acertos": 30,
+    "percentual": 88.2,
+    "por_categoria": {
+      "ambigua": {
+        "acertos": 3,
+        "percentual": 75.0,
+        "total": 4
+      },
+      "contexto": {
+        "acertos": 3,
+        "percentual": 100.0,
+        "total": 3
+      },
+      "encaminhamento": {
+        "acertos": 1,
+        "percentual": 50.0,
+        "total": 2
+      },
+      "esperada": {
+        "acertos": 6,
+        "percentual": 100.0,
+        "total": 6
+      },
+      "fora_escopo": {
+        "acertos": 5,
+        "percentual": 83.3,
+        "total": 6
+      },
+      "limite": {
+        "acertos": 5,
+        "percentual": 100.0,
+        "total": 5
+      },
+      "reformulacao": {
+        "acertos": 6,
+        "percentual": 100.0,
+        "total": 6
+      },
+      "regra_negocio": {
+        "acertos": 1,
+        "percentual": 50.0,
+        "total": 2
+      }
+    },
+    "total": 34
+  },
+  "data_referencia": "2026-11-18T18:00:00-03:00",
+  "dataset": {
+    "arquivo": "intencoes_treino.csv",
+    "n_frases": 277
+  },
+  "limiar_confianca": 0.45,
+  "melhorias_aplicadas": [
+    {
+      "causa": "O treino tinha várias frases fora_escopo do tipo \"qual o horário do banco/cartório/detran…\". Sem o complemento, \"qual o horário?\" ficava mais perto delas (fora_escopo 0,59 contra horario_localizacao 0,40) e a Maresia recusava a pergunta mais comum do domínio.",
+      "id": "A1",
+      "melhoria": "Dataset v1.6: +12 frases curtas de horario_localizacao. Testes de ponta a ponta em testes/test_integracao.py passam pelo classificador real. \"qual o horário do banco hoje?\" continua em fora_escopo.",
+      "mensagem": "qual o horário? / qual o expediente?",
+      "situacao": "aplicada"
+    },
+    {
+      "causa": "\"ônibus\" é tema reservado no treino e a base não tinha transporte público: a mensagem caía em fallback.",
+      "id": "A2",
+      "melhoria": "como_chegar.onibus na base (TICEN → TISAN pela SC-401) e regra _consultar_onibus no diálogo (ônibus + destino no restaurante), sem frases de ônibus no treino. O caso T22 (ônibus TICEN–UFSC) continua recusado.",
+      "mensagem": "como faço pra chegar de ônibus?",
+      "situacao": "aplicada"
+    }
+  ],
+  "taxas_casos": {
+    "encaminhamento_humano": {
+      "percentual": 8.8,
+      "quantidade": 3
+    },
+    "esclarecimento": {
+      "percentual": 8.8,
+      "quantidade": 3
+    },
+    "nao_entendi": {
+      "percentual": 2.9,
+      "quantidade": 1
+    },
+    "por_tipo": {
+      "abstencao": 5,
+      "aceita": 23,
+      "encaminhamento": 1,
+      "esclarecimento": 3,
+      "fallback": 1,
+      "reserva": 1
+    },
+    "recusa": {
+      "percentual": 14.7,
+      "quantidade": 5
+    },
+    "total_casos": 34
+  },
+  "validacao_cruzada": {
+    "acuracia_desvio": 0.0533,
+    "acuracia_media": 0.827,
+    "f1_macro_desvio": 0.0538,
+    "f1_macro_media": 0.8147,
+    "folds": 5,
+    "matriz_confusao": {
+      "rotulos": [
+        "cardapio_alergenicos",
+        "fora_escopo",
+        "horario_localizacao",
+        "reserva"
+      ],
+      "valores": [
+        [
+          55,
+          5,
+          3,
+          0
+        ],
+        [
+          7,
+          34,
+          11,
+          7
+        ],
+        [
+          2,
+          8,
+          71,
+          3
+        ],
+        [
+          0,
+          1,
+          1,
+          69
+        ]
+      ]
+    },
+    "por_intencao": {
+      "cardapio_alergenicos": {
+        "f1": 0.8661,
+        "precisao": 0.8594,
+        "recall": 0.873,
+        "suporte": 63
+      },
+      "fora_escopo": {
+        "f1": 0.6355,
+        "precisao": 0.7083,
+        "recall": 0.5763,
+        "suporte": 59
+      },
+      "horario_localizacao": {
+        "f1": 0.8353,
+        "precisao": 0.8256,
+        "recall": 0.8452,
+        "suporte": 84
+      },
+      "reserva": {
+        "f1": 0.92,
+        "precisao": 0.8734,
+        "recall": 0.9718,
+        "suporte": 71
+      }
+    },
+    "semente": 42
+  }
+}

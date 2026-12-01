@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.metrics import classification_report, confusion_matrix, precision_recall_fscore_support
 from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_validate
 
 from chatbot.config import ARQUIVO_MODELO, CAMINHO_DATASET, FOLDS_VALIDACAO, SEMENTE
@@ -42,6 +42,37 @@ def _formatar_matriz(matriz, rotulos: list[str]) -> str:
             + " ".join(str(v).rjust(largura_celula) for v in valores)
         )
     return "\n".join(linhas)
+
+
+def metricas_por_intencao(intencoes: list[str], previstas, rotulos: list[str]) -> dict:
+    """Precisão, recall, F1 e suporte de cada intenção, mais a matriz de confusão.
+
+    intencoes: rótulos reais; previstas: previsões fora do fold de treino
+    (cross_val_predict); rotulos: ordem das intenções na saída e nas linhas e
+    colunas da matriz. Valores arredondados em 4 casas para a saída ser estável.
+
+    Returns:
+        {"por_intencao": {intencao: {"precisao", "recall", "f1", "suporte"}},
+         "matriz_confusao": {"rotulos": [...], "valores": [[...], ...]}}
+        A matriz tem linhas = intenção real e colunas = intenção prevista.
+    """
+    precisao, recall, f1, suporte = precision_recall_fscore_support(
+        intencoes, previstas, labels=rotulos, zero_division=0
+    )
+    por_intencao = {
+        rotulo: {
+            "precisao": round(float(p), 4),
+            "recall": round(float(r), 4),
+            "f1": round(float(f), 4),
+            "suporte": int(s),
+        }
+        for rotulo, p, r, f, s in zip(rotulos, precisao, recall, f1, suporte)
+    }
+    matriz = confusion_matrix(intencoes, previstas, labels=rotulos)
+    return {
+        "por_intencao": por_intencao,
+        "matriz_confusao": {"rotulos": list(rotulos), "valores": matriz.tolist()},
+    }
 
 
 def treinar(
@@ -94,8 +125,9 @@ def treinar(
     mostrar()
     mostrar("Relatório por intenção (previsões fora do fold de treino):")
     mostrar(classification_report(intencoes, previstas, labels=rotulos, digits=3))
+    detalhes = metricas_por_intencao(intencoes, previstas, rotulos)
     mostrar("Matriz de confusão (linhas = real, colunas = prevista):")
-    mostrar(_formatar_matriz(confusion_matrix(intencoes, previstas, labels=rotulos), rotulos))
+    mostrar(_formatar_matriz(np.array(detalhes["matriz_confusao"]["valores"]), rotulos))
 
     # d) Modelo final com o dataset inteiro.
     modelo = treinar_modelo(frases, intencoes)
@@ -106,6 +138,8 @@ def treinar(
         "acuracia_media": acuracia_media,
         "acuracia_desvio": acuracia_desvio,
         "f1_macro": f1_macro,
+        "por_intencao": detalhes["por_intencao"],
+        "matriz_confusao": detalhes["matriz_confusao"],
         "n_frases": len(frases),
         "caminho_modelo": Path(caminho),
     }
