@@ -1,5 +1,13 @@
 """Gerenciador de dialogo da Maresia.
 
+Responsabilidade na arquitetura: e o "cerebro" da conversa. Recebe cada
+mensagem, decide qual camada responde (regras, fluxo de reserva, consultas
+diretas a base, classificador), consulta a base de conhecimento e as
+entidades extraidas, monta o texto da resposta e atualiza o estado da
+conversa (EstadoConversa) para o turno seguinte. O servidor (app.py) e a
+avaliacao (avaliar.py) conversam com a Maresia so por meio de
+GerenciadorDialogo.responder().
+
 Para cada mensagem, nesta ordem:
 1. regras prioritarias (atendente, cancelar, ajuda, saudacao/despedida),
    avaliadas sobre o texto pre-processado, antes do classificador;
@@ -165,7 +173,9 @@ MENSAGENS_CONSULTA = {
 # Pergunta de porcao ("tem prato para 2 pessoas?"): fala de prato/porcao e
 # nao de reserva/mesa. Sem esta regra, "2 pessoas" abria o fluxo de reserva.
 _RE_PORCAO = re.compile(r"\b(?:pratos?|porcao|porcoes|serve|servem|individua\w*)\b")
+# "prato individual": porcao para 1 pessoa, mesmo sem numero na mensagem.
 _RE_INDIVIDUAL = re.compile(r"\bindividua\w*\b")
+# Palavras de reserva: impedem que porcao e preco sejam tratados como cardapio.
 _RE_FALA_DE_RESERVA = re.compile(r"\b(?:reserv\w*|mesas?|lugar|lugares)\b")
 # Bebidas: a base nao tem a carta de bebidas, entao a Maresia indica a equipe.
 _RE_BEBIDAS = re.compile(
@@ -179,6 +189,7 @@ _RE_TERMO_PROCURADO = re.compile(
     r"(?:(?:algum|alguma|um|uma|o|a)\s+)?(?P<termo>[^?!.,;]+?)\s*[?!.]*\s*$",
     re.IGNORECASE,
 )
+# Tamanho maximo do termo procurado para responder "nao encontrei X".
 _MAX_PALAVRAS_TERMO = 4
 
 # Categorias do cardapio na ordem de exibicao: nome no plural e se o
@@ -204,6 +215,7 @@ _ALERGENICO_DA_RESTRICAO = {"sem_gluten": "trigo_gluten", "sem_lactose": "leite"
 # Oracoes de uma mensagem ja pre-processada (sem pontuacao), para achar o
 # alergenico que o cliente LIBERA: "sou alergico a camarao mas como peixe".
 _RE_SEPARA_ORACOES = re.compile(r"\b(?:mas|porem|so que|entretanto|contudo|e)\b")
+# Pontuacao que separa oracoes no texto original (antes do pre-processamento).
 _RE_PONTUACAO_ORACOES = re.compile(r"[,;.!?]")
 # A liberacao vem no inicio da oracao ("como peixe") ou no fim ("peixe eu
 # como", "leite tudo bem"). Perguntas ("o que posso comer", "quais pratos...")
@@ -218,6 +230,7 @@ _RE_LIBERADO_FIM = re.compile(
 )
 # Continuacao que fala do mesmo prato do turno anterior ("e camarao?").
 _RE_CONTINUACAO = re.compile(r"^(?:e|tambem)\b")
+# Pedido para ver o cardapio inteiro.
 _RE_VER_CARDAPIO = re.compile(
     r"\b(?:cardapio|menu|pratos|opcoes|o que (?:voces )?(?:tem|servem|serve|oferecem))\b"
 )
@@ -229,6 +242,7 @@ _NOMES_RESTRICOES = {
     "sem_gluten": "sem glúten",
     "sem_lactose": "sem lactose",
 }
+# Turno da base -> nome exibido ao cliente.
 _NOMES_TURNOS = {"almoco": "almoço", "jantar": "jantar"}
 
 # Indices das mensagens de encaminhamento_humano na base: a 1a fala de
@@ -242,14 +256,17 @@ SLOTS_RESERVA = ("pessoas", "data", "horario", "nome")
 
 # Chaves de funcionamento.dias na base, na ordem de date.weekday().
 _CHAVES_DIAS = ("segunda", "terca", "quarta", "quinta", "sexta", "sabado", "domingo")
+# Nomes completos dos dias, na mesma ordem, para os textos.
 _NOMES_DIAS = (
     "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira",
     "sexta-feira", "sábado", "domingo",
 )
+# Nomes dos meses para as datas por extenso.
 _NOMES_MESES = (
     "janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
     "agosto", "setembro", "outubro", "novembro", "dezembro",
 )
+# Turnos de funcionamento, na ordem do dia.
 _TURNOS = ("almoco", "jantar")
 
 # --- Regras prioritarias ------------------------------------------------------
@@ -323,6 +340,7 @@ _RE_SLOT_ALTERAR = {
     "horario": re.compile(r"\b(?:horario|hora)\b"),
     "nome": re.compile(r"\bnome\b"),
 }
+# Verbo de mudanca ("alterar", "mudar", "trocar", "esta errado").
 _RE_VERBO_ALTERAR = re.compile(r"\b(?:alter\w*|mud\w*|troc\w*|corrig\w*|errad[oa])\b")
 # Resposta curta de uma palavra so ("4", "quatro", "20"): sem a palavra
 # "pessoas" ou "h", extrair_entidades nao sabe o que ela e. "num" e como o
@@ -362,6 +380,7 @@ _PALAVRAS_DATA = frozenset(
     "manha tarde noite almoco jantar meio meia as h hs horas "
     "e no na o a de do da para".split()
 )
+# "que vem" ("sabado que vem") e removido antes de conferir a data solta.
 _RE_QUE_VEM = re.compile(r"\bque vem\b")
 
 # Resolucao do esclarecimento por palavra-chave, em respostas curtas.
@@ -396,21 +415,27 @@ _RE_EVITAR = re.compile(
 class EstadoConversa:
     """Estado de uma conversa entre uma mensagem e outra.
 
-    falhas_seguidas: mensagens seguidas sem entender (fallback).
-    assunto_anterior: intencao da ultima resposta aceita.
-    esclarecimento: intencoes candidatas aguardando o cliente escolher.
-    slots: dados da reserva em andamento (pessoas, data, horario, nome).
-    encaminhado: se a conversa ja foi encaminhada para um atendente.
-    etapa_reserva: None (sem reserva), "coletando" ou "confirmando".
-    ultimo_prato: id do ultimo prato usado numa resposta aceita.
-    ultima_data: ultima data (ISO) usada numa resposta aceita ou recebida
-    solta ("Sabado").
-    data_solta: {"data", "horario"} de uma data recebida sem assunto, enquanto
-    o cliente nao escolhe entre reserva e horario (esclarecimento pendente).
-    filtros_cardapio: filtros da ultima lista do cardapio (categorias,
-    restricoes, alergenicos, grupos, evitar), para a continuacao herdar
-    ("sou alergico a frutos do mar" -> "e entrada?"). None quando a ultima
-    resposta do cardapio foi sobre um prato.
+    Cada sessao do app tem o seu EstadoConversa; o GerenciadorDialogo le e
+    altera este objeto a cada mensagem.
+
+    Attributes:
+        falhas_seguidas (int): mensagens seguidas sem entender (fallback).
+        assunto_anterior (str | None): intencao da ultima resposta aceita.
+        esclarecimento (list[str] | None): intencoes candidatas aguardando o
+            cliente escolher.
+        slots (dict): dados da reserva em andamento (pessoas, data, horario, nome).
+        encaminhado (bool): se a conversa ja foi encaminhada para um atendente.
+        etapa_reserva (str | None): None (sem reserva), "coletando" ou "confirmando".
+        ultimo_prato (str | None): id do ultimo prato usado numa resposta aceita.
+        ultima_data (str | None): ultima data (ISO) usada numa resposta aceita
+            ou recebida solta ("Sabado").
+        data_solta (dict | None): {"data", "horario"} de uma data recebida sem
+            assunto, enquanto o cliente nao escolhe entre reserva e horario
+            (esclarecimento pendente).
+        filtros_cardapio (dict | None): filtros da ultima lista do cardapio
+            (categorias, restricoes, alergenicos, grupos, evitar), para a
+            continuacao herdar ("sou alergico a frutos do mar" -> "e entrada?").
+            None quando a ultima resposta do cardapio foi sobre um prato.
     """
 
     falhas_seguidas: int = 0
@@ -425,7 +450,7 @@ class EstadoConversa:
     filtros_cardapio: dict | None = None
 
     def reiniciar(self) -> None:
-        """Volta o estado ao inicio da conversa."""
+        """Volta o estado ao inicio da conversa (todos os campos no padrao)."""
         self.falhas_seguidas = 0
         self.assunto_anterior = None
         self.esclarecimento = None
@@ -447,10 +472,17 @@ class EstadoConversa:
 class Resposta:
     """Resposta da Maresia a uma mensagem.
 
-    tipo: "regra", "aceita", "esclarecimento", "abstencao", "fallback",
-    "encaminhamento" ou "reserva" (passo do fluxo de reserva).
-    herdou_contexto: a mensagem foi respondida herdando o assunto (e a
-    entidade que faltava) do turno anterior.
+    Attributes:
+        texto (str): texto exibido ao cliente.
+        intencao (str | None): intencao que a resposta atendeu (None em
+            regras, esclarecimentos e fallback).
+        tipo (str): "regra", "aceita", "esclarecimento", "abstencao",
+            "fallback", "encaminhamento" ou "reserva" (passo do fluxo de reserva).
+        confianca (float | None): probabilidade da intencao mais provavel,
+            quando o classificador participou.
+        herdou_contexto (bool): a mensagem foi respondida herdando o assunto
+            (e a entidade que faltava) do turno anterior.
+        probabilidades (dict[str, float]): probabilidades do classificador.
     """
 
     texto: str
@@ -464,13 +496,27 @@ class Resposta:
 
 
 def carregar_base(caminho=CAMINHO_BASE) -> dict:
-    """Le a base de conhecimento (JSON em UTF-8)."""
+    """Le a base de conhecimento (JSON em UTF-8).
+
+    Args:
+        caminho (str | Path): arquivo da base. Padrao: CAMINHO_BASE.
+
+    Returns:
+        dict: conteudo da base.
+    """
     with open(caminho, encoding="utf-8") as arquivo:
         return json.load(arquivo)
 
 
 def _campos_texto(base: dict) -> dict:
-    """Campos usados nos textos de ajuda e saudacao (restaurante e assuntos)."""
+    """Campos usados nos textos de ajuda e saudacao (restaurante e assuntos).
+
+    Args:
+        base (dict): base de conhecimento.
+
+    Returns:
+        dict: "restaurante", "assunto_1", "assunto_2" e "assunto_3".
+    """
     assuntos = list(NOMES_INTENCOES.values())
     return {
         "restaurante": base["restaurante"]["nome"],
@@ -481,29 +527,61 @@ def _campos_texto(base: dict) -> dict:
 
 
 def mensagem_boas_vindas(base: dict | None = None) -> str:
-    """Texto de boas-vindas: a mesma saudacao da regra prioritaria."""
+    """Texto de boas-vindas: a mesma saudacao da regra prioritaria.
+
+    Args:
+        base (dict | None): base de conhecimento (carregada do disco se None).
+
+    Returns:
+        str: saudacao com o nome do restaurante e os assuntos atendidos.
+    """
     base = base if base is not None else carregar_base()
     return MENSAGENS_REGRAS["saudacao"].format(**_campos_texto(base))
 
 
 def _agora_real() -> datetime:
-    """Data e hora atuais no FUSO_HORARIO do config."""
+    """Data e hora atuais no FUSO_HORARIO do config.
+
+    Returns:
+        datetime: instante atual com fuso.
+    """
     return datetime.now(ZoneInfo(FUSO_HORARIO))
 
 
 def _minutos(hhmm: str) -> int:
-    """'20:30' -> 1230 (minutos desde a meia-noite)."""
+    """'20:30' -> 1230 (minutos desde a meia-noite).
+
+    Args:
+        hhmm (str): horario no formato "HH:MM".
+
+    Returns:
+        int: minutos desde a meia-noite.
+    """
     hora, minuto = hhmm.split(":")
     return int(hora) * 60 + int(minuto)
 
 
 def _hhmm(minutos: int) -> str:
-    """1230 -> '20:30'."""
+    """1230 -> '20:30'.
+
+    Args:
+        minutos (int): minutos desde a meia-noite.
+
+    Returns:
+        str: horario no formato "HH:MM".
+    """
     return f"{minutos // 60:02d}:{minutos % 60:02d}"
 
 
 def _data_por_extenso(dia: date) -> str:
-    """date(2026, 11, 21) -> 'sábado, 21 de novembro de 2026'."""
+    """date(2026, 11, 21) -> 'sábado, 21 de novembro de 2026'.
+
+    Args:
+        dia (date): data a formatar.
+
+    Returns:
+        str: dia da semana, dia, mes e ano por extenso.
+    """
     return (
         f"{_NOMES_DIAS[dia.weekday()]}, {dia.day} de "
         f"{_NOMES_MESES[dia.month - 1]} de {dia.year}"
@@ -511,25 +589,53 @@ def _data_por_extenso(dia: date) -> str:
 
 
 def _no_dia(dia: date) -> str:
-    """Artigo + dia da semana: 'na segunda-feira', 'no sábado'."""
+    """Artigo + dia da semana: 'na segunda-feira', 'no sábado'.
+
+    Args:
+        dia (date): data de referencia.
+
+    Returns:
+        str: "no" para sabado e domingo, "na" para os outros dias.
+    """
     artigo = "no" if dia.weekday() >= 5 else "na"
     return f"{artigo} {_NOMES_DIAS[dia.weekday()]}"
 
 
 def _plural(n: int, singular: str, plural: str) -> str:
-    """1 -> '1 pessoa'; 4 -> '4 pessoas'."""
+    """1 -> '1 pessoa'; 4 -> '4 pessoas'.
+
+    Args:
+        n (int): quantidade.
+        singular (str): palavra no singular.
+        plural (str): palavra no plural.
+
+    Returns:
+        str: quantidade seguida da forma correta.
+    """
     return f"{n} {singular if n == 1 else plural}"
 
 
 def _juntar(itens: list[str]) -> str:
-    """['a', 'b', 'c'] -> 'a, b e c'."""
+    """['a', 'b', 'c'] -> 'a, b e c'.
+
+    Args:
+        itens (list[str]): itens a juntar.
+
+    Returns:
+        str: itens separados por virgula, com "e" antes do ultimo.
+    """
+    # Zero ou um item: nao ha o que separar.
     if len(itens) <= 1:
         return "".join(itens)
     return ", ".join(itens[:-1]) + " e " + itens[-1]
 
 
 def _filtros_vazios() -> dict:
-    """Filtros do cardapio sem nenhum criterio (cardapio completo)."""
+    """Filtros do cardapio sem nenhum criterio (cardapio completo).
+
+    Returns:
+        dict: todas as chaves de filtro com listas vazias ou None.
+    """
     return {
         "categorias": [], "restricoes": [], "alergenicos": [], "grupos": [], "evitar": False,
         "preco_min": None, "preco_max": None, "ordem": None,
@@ -548,9 +654,17 @@ def _mesclar_filtros(anterior: dict, novo: dict) -> dict:
     - faixa de preco nova substitui a anterior; sem faixa nova, a anterior
       continua ("ate 50 reais" -> "e sem gluten?");
     - "mais barato"/"mais caro" vale so para a mensagem em que aparece.
+
+    Args:
+        anterior (dict): filtros da ultima lista (estado.filtros_cardapio).
+        novo (dict): filtros extraidos da mensagem atual.
+
+    Returns:
+        dict: filtros combinados, com as mesmas chaves de _filtros_vazios().
     """
     tem_faixa_nova = novo.get("preco_min") is not None or novo.get("preco_max") is not None
     faixa = novo if tem_faixa_nova else anterior
+    # Ha alergenico novo: acumula (mesmo sentido) ou substitui (sentido oposto).
     if novo["alergenicos"]:
         if anterior["alergenicos"] and anterior["evitar"] == novo["evitar"]:
             alergenicos = _unicos(anterior["alergenicos"] + novo["alergenicos"])
@@ -558,6 +672,7 @@ def _mesclar_filtros(anterior: dict, novo: dict) -> dict:
         else:
             alergenicos, grupos = novo["alergenicos"], novo["grupos"]
         evitar = novo["evitar"]
+    # Sem alergenico novo: os da lista anterior continuam valendo.
     else:
         alergenicos, grupos, evitar = anterior["alergenicos"], anterior["grupos"], anterior["evitar"]
     return {
@@ -573,10 +688,20 @@ def _mesclar_filtros(anterior: dict, novo: dict) -> dict:
 
 
 def _extremo_por_categoria(pratos: list[dict], ordem: str) -> list[dict]:
-    """O prato mais barato (ordem "barato") ou mais caro ("caro") de cada categoria."""
+    """O prato mais barato (ordem "barato") ou mais caro ("caro") de cada categoria.
+
+    Args:
+        pratos (list[dict]): pratos ja filtrados.
+        ordem (str): "barato" ou "caro".
+
+    Returns:
+        list[dict]: no maximo um prato por categoria, na ordem de exibicao.
+    """
     escolha = min if ordem == "barato" else max
     extremos = []
+    # Percorre as categorias na ordem de exibicao e pega o extremo de cada uma.
     for categoria in _CATEGORIAS_CARDAPIO:
+        # Percorre os pratos e separa os desta categoria.
         da_categoria = [p for p in pratos if p["categoria"] == categoria]
         if da_categoria:
             extremos.append(escolha(da_categoria, key=lambda p: p["preco"]))
@@ -584,17 +709,35 @@ def _extremo_por_categoria(pratos: list[dict], ordem: str) -> list[dict]:
 
 
 def _preco(valor: float) -> str:
-    """59.9 -> 'R$ 59,90'."""
+    """59.9 -> 'R$ 59,90'.
+
+    Args:
+        valor (float): preco em reais.
+
+    Returns:
+        str: preco formatado com virgula decimal.
+    """
     return f"R$ {valor:.2f}".replace(".", ",")
 
 
 def _unicos(itens: list) -> list:
-    """Remove repetidos mantendo a ordem."""
+    """Remove repetidos mantendo a ordem.
+
+    Args:
+        itens (list): valores quaisquer (hashable).
+
+    Returns:
+        list: valores sem repeticao, na ordem da primeira ocorrencia.
+    """
     return list(dict.fromkeys(itens))
 
 
 class GerenciadorDialogo:
-    """Decide a resposta de cada mensagem e atualiza o EstadoConversa."""
+    """Decide a resposta de cada mensagem e atualiza o EstadoConversa.
+
+    Um mesmo gerenciador atende varias conversas: todo o estado de cada uma
+    fica no EstadoConversa passado a responder().
+    """
 
     def __init__(
         self,
@@ -603,21 +746,29 @@ class GerenciadorDialogo:
         aleatorio: random.Random | None = None,
         agora: Callable[[], datetime] | None = None,
     ):
-        """modelo: pipeline treinado; base: base de conhecimento (carregada
-        de CAMINHO_BASE se omitida); aleatorio: gerador para sortear entre
-        as variacoes de cada mensagem; agora: funcao que devolve o datetime
-        atual no FUSO_HORARIO (padrao: relogio real). Os dois ultimos
-        permitem resultados fixos nos testes.
+        """Prepara o gerenciador com o modelo e os dados da base.
+
+        Args:
+            modelo (Pipeline | None): pipeline treinado do classificador.
+            base (dict | None): base de conhecimento (carregada de
+                CAMINHO_BASE se omitida).
+            aleatorio (random.Random | None): gerador para sortear entre as
+                variacoes de cada mensagem.
+            agora (Callable[[], datetime] | None): funcao que devolve o
+                datetime atual no FUSO_HORARIO (padrao: relogio real).
+                Os dois ultimos permitem resultados fixos nos testes.
         """
         self.modelo = modelo
         self.base = base if base is not None else carregar_base()
         self.aleatorio = aleatorio or random.Random()
         self.agora = agora or _agora_real
+        # Percorre as intencoes da base e indexa as respostas fixas de cada uma.
         self.respostas_fixas = {
             item["intencao"]: item["respostas_fixas"] for item in self.base["intencoes"]
         }
         self.regras_reserva = self.base["reserva"]
         self.funcionamento = self.base["funcionamento"]["dias"]
+        # Percorre o cardapio e indexa cada prato pelo seu id.
         self.pratos = {prato["id"]: prato for prato in self.base["cardapio"]}
         self.alergenicos = self.base["alergenicos"]["itens"]
         self._campos_texto = _campos_texto(self.base)
@@ -625,11 +776,21 @@ class GerenciadorDialogo:
     # --- Entrada principal ----------------------------------------------------
 
     def responder(self, mensagem: str, estado: EstadoConversa) -> Resposta:
-        """Responde a mensagem: regras, depois reserva em andamento, depois o modelo."""
+        """Responde a mensagem: regras, depois reserva em andamento, depois o modelo.
+
+        Args:
+            mensagem (str): mensagem original do cliente.
+            estado (EstadoConversa): estado da conversa (alterado no lugar).
+
+        Returns:
+            Resposta: texto, intencao, tipo e dados da decisao.
+        """
         texto = preprocessar(mensagem)
         resposta = self._aplicar_regras(texto, estado)
+        # 1) Uma regra prioritaria casou: responde sem consultar o modelo.
         if resposta is not None:
             return resposta
+        # 2) Reserva em andamento: a mensagem e lida como resposta ao passo atual.
         if estado.etapa_reserva is not None:
             # No meio da reserva, "4 pessoas e sabado" e preenchimento de
             # slots, nao pedido multiplo nem data solta: por isso vem antes.
@@ -661,6 +822,7 @@ class GerenciadorDialogo:
         if resposta_preco is not None:
             return resposta_preco
 
+        # 3) Pedidos de assuntos diferentes na mesma mensagem.
         multiplos = detectar_pedidos_multiplos(self.modelo, mensagem)
         if multiplos is not None:
             resposta = self._perguntar_por_onde_comecar(multiplos, estado)
@@ -674,8 +836,10 @@ class GerenciadorDialogo:
             if self._so_data(texto, entidades):
                 return self._esclarecer_data(estado, entidades)
 
+        # 4) Classificador + politica de decisao, com heranca de contexto.
         decisao = self._ajustar_decisao(classificar(self.modelo, mensagem), mensagem)
         resposta = self._herdar_contexto(mensagem, texto, decisao, estado)
+        # 5) Sem heranca, a decisao do modelo define a resposta.
         if resposta is None:
             resposta = self._tratar_decisao(decisao, estado, mensagem)
         resposta.probabilidades = decisao.probabilidades
@@ -698,17 +862,30 @@ class GerenciadorDialogo:
            ou os filtros da ultima lista, que se somam aos novos);
         c) o classificador nao aceitou outra intencao (ex.: "quero
            reservar uma mesa" depois de uma pergunta de horario nao herda).
+
+        Args:
+            mensagem (str): mensagem original.
+            texto (str): mensagem pre-processada.
+            decisao (Decisao): decisao do classificador para a mensagem.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            Resposta | None: resposta com herdou_contexto=True, ou None.
         """
         assunto = estado.assunto_anterior
+        # a) Sem assunto anterior nao ha o que herdar.
         if assunto is None:
             return None
+        # b) Mensagem longa e um pedido novo, nao continuacao.
         if len(texto.split()) > MAX_PALAVRAS_HERANCA:
             return None
+        # c) O modelo aceitou outra intencao com confianca: vale ela.
         if decisao.tipo == "aceita" and decisao.intencao != assunto:
             return None
 
         entidades = extrair_entidades(mensagem, self.agora())
         herdar_filtros = False
+        # Assunto anterior de horario/localizacao.
         if assunto == "horario_localizacao":
             # Com data, so a data muda ("e no domingo?"). Sem data, herda se a
             # continuacao tem um subtema da base ("e e pago?", "e o endereco?").
@@ -718,6 +895,7 @@ class GerenciadorDialogo:
 
                 if responder_horario_localizacao(mensagem, self.base, self.agora()) is None:
                     return None
+        # Assunto anterior de cardapio: herda o prato ou os filtros da lista.
         elif assunto == "cardapio_alergenicos":
             tem_criterio = entidades["alergenicos"] or entidades["restricoes"]
             sem_prato = not entidades["pratos"] and not entidades["pratos_ambiguos"]
@@ -738,6 +916,7 @@ class GerenciadorDialogo:
                 herdar_filtros = True
             else:
                 return None
+        # Reserva e outros assuntos nao tem heranca por aqui.
         else:
             return None
 
@@ -756,30 +935,43 @@ class GerenciadorDialogo:
         Qualquer regra que case zera falhas_seguidas: a mensagem foi entendida.
         Com uma reserva em andamento, cancelar encerra o fluxo e as demais
         regras (ajuda, saudacao, despedida) lembram o passo pendente.
+
+        Args:
+            texto (str): mensagem pre-processada.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            Resposta | None: resposta da regra que casou, ou None.
         """
         em_reserva = estado.etapa_reserva is not None
 
+        # a) Pedido de atendente humano.
         if _RE_ATENDENTE.search(texto):
             estado.falhas_seguidas = 0
             estado.encaminhado = True
             return Resposta(self._encaminhamento(_ENCAMINHAR_POR_PEDIDO), None, "encaminhamento")
 
+        # b) Cancelar (o comando sozinho, ou qualquer cancelamento no meio da reserva).
         if _RE_CANCELAR.match(texto) or (em_reserva and _RE_CANCELAR_NO_FLUXO.search(texto)):
             estado.falhas_seguidas = 0
             estado.encerrar_reserva()
             estado.esclarecimento = None
             return Resposta(MENSAGENS_REGRAS["cancelar"], None, "regra")
 
+        # a2) Contato: telefone e WhatsApp da base.
         if _RE_CONTATO.search(texto):
             estado.falhas_seguidas = 0
             restaurante = self.base["restaurante"]
             texto_resposta = MENSAGENS_REGRAS["contato"].format(
                 whatsapp=restaurante["whatsapp"], telefone=restaurante["telefone"]
             )
+            # Na reserva, lembra o passo pendente depois da resposta.
             if em_reserva:
                 texto_resposta += "\n\n" + self._lembrete(estado)
             return Resposta(texto_resposta, None, "regra")
 
+        # c) e d) Percorre as regras de mensagem inteira (ajuda, saudacao e
+        # despedida), na ordem; a primeira que casar responde.
         for nome, regex in (
             ("ajuda", _RE_AJUDA),
             ("saudacao", _RE_SAUDACAO),
@@ -802,18 +994,37 @@ class GerenciadorDialogo:
         cair em fora_escopo por exclusao, mas o modelo nao entendeu nada: e
         uma falha, nao uma recusa de assunto. Abstencoes com palavras
         conhecidas ("qual a previsao do tempo") continuam abstencoes.
+
+        Args:
+            decisao (Decisao): decisao original do classificador.
+            mensagem (str): mensagem original.
+
+        Returns:
+            Decisao: a mesma decisao, ou um fallback no lugar da abstencao.
         """
         if decisao.tipo == "abstencao" and not self._tem_palavra_conhecida(mensagem):
             return Decisao("fallback", decisao.intencao, decisao.confianca, [], decisao.probabilidades)
         return decisao
 
     def _tem_palavra_conhecida(self, mensagem: str) -> bool:
-        """Diz se alguma palavra da mensagem esta no vocabulario de palavras do modelo."""
+        """Diz se alguma palavra da mensagem esta no vocabulario de palavras do modelo.
+
+        Args:
+            mensagem (str): mensagem original.
+
+        Returns:
+            bool: True se ao menos uma palavra foi vista no treino (ou se o
+            modelo nao tem o vetorizador esperado).
+        """
+        # Modelos sem o vetorizador "palavras" (ex.: substitutos nos testes)
+        # nao permitem a checagem: nesse caso nada e ajustado.
         try:
             vetorizadores = dict(self.modelo.named_steps["vetorizadores"].transformer_list)
             vocabulario = vetorizadores["palavras"].vocabulary_
         except (AttributeError, KeyError):
             return True  # modelo sem o vetorizador esperado: nao ajusta nada
+        # Percorre as palavras da mensagem pre-processada procurando alguma
+        # que exista no vocabulario do TF-IDF de palavras.
         return any(palavra in vocabulario for palavra in preprocessar(mensagem).split())
 
     # --- Data solta e resolucao do esclarecimento -----------------------------
@@ -825,14 +1036,30 @@ class GerenciadorDialogo:
         palavras de data, periodo, horario e conectivos curtos, nao sobre
         nenhuma palavra. Em "sabado voces abrem?" e "quero reservar sabado"
         sobram palavras: nao sao data solta.
+
+        Args:
+            texto (str): mensagem pre-processada.
+            entidades (dict): entidades da mensagem.
+
+        Returns:
+            bool: True se a mensagem e so uma data.
         """
         if not entidades.get("data"):
             return False
         palavras = _RE_QUE_VEM.sub(" ", preprocessar(texto)).split()
+        # Percorre as palavras restantes: todas precisam ser de data/periodo.
         return bool(palavras) and all(p in _PALAVRAS_DATA for p in palavras)
 
     def _esclarecer_data(self, estado: EstadoConversa, entidades: dict) -> Resposta:
-        """Data solta: guarda a data (e o horario) e pergunta se e reserva ou horario."""
+        """Data solta: guarda a data (e o horario) e pergunta se e reserva ou horario.
+
+        Args:
+            estado (EstadoConversa): estado da conversa.
+            entidades (dict): entidades da mensagem (com "data").
+
+        Returns:
+            Resposta: pergunta de esclarecimento entre reserva e horario.
+        """
         estado.ultima_data = entidades["data"]
         estado.data_solta = {"data": entidades["data"], "horario": entidades.get("horario")}
         estado.esclarecimento = ["reserva", "horario_localizacao"]
@@ -848,9 +1075,19 @@ class GerenciadorDialogo:
         "reserva", "reservar", "mesa" -> reserva; "horario", "abre",
         "funcionamento" -> horario_localizacao. So vale se a intencao for uma
         das candidatas pendentes e se so uma delas casar.
+
+        Args:
+            texto (str): mensagem pre-processada.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            str | None: a intencao escolhida, ou None.
         """
+        # Sem esclarecimento pendente, ou mensagem longa: nao e escolha curta.
         if not estado.esclarecimento or len(texto.split()) > MAX_PALAVRAS_HERANCA:
             return None
+        # Percorre as palavras-chave de cada intencao e guarda as candidatas
+        # pendentes cuja palavra-chave aparece na mensagem.
         achadas = [
             intencao for intencao, regex in _PALAVRAS_CHAVE_INTENCAO
             if intencao in estado.esclarecimento and regex.search(texto)
@@ -864,9 +1101,18 @@ class GerenciadorDialogo:
         a reserva comeca com o slot data (e horario) preenchido; o horario
         responde o funcionamento daquele dia. Se a resposta traz uma data
         propria ("e domingo?" -> esclarecimento -> "e segunda?"), vale a nova.
+
+        Args:
+            intencao (str): intencao escolhida pelo cliente ou aceita pelo modelo.
+            estado (EstadoConversa): estado da conversa.
+            mensagem (str): mensagem original.
+
+        Returns:
+            str: texto da resposta.
         """
         pendente = estado.esclarecimento
         data_solta = estado.data_solta if pendente else None
+        # Esclarecimento de data solta: uma data nova na resposta substitui a antiga.
         if data_solta:
             novas = extrair_entidades(mensagem, self.agora())
             if novas["data"]:
@@ -879,8 +1125,10 @@ class GerenciadorDialogo:
         estado.data_solta = None
         estado.assunto_anterior = intencao
 
+        # Data solta + reserva: a reserva ja comeca com a data (e o horario).
         if data_solta and intencao == "reserva":
             return self._iniciar_reserva(mensagem, estado, slots_iniciais=data_solta)
+        # Data solta + horario: responde o funcionamento daquele dia.
         if data_solta and intencao == "horario_localizacao":
             estado.ultima_data = data_solta["data"]
             return self._horario_do_dia(date.fromisoformat(data_solta["data"]))
@@ -892,9 +1140,17 @@ class GerenciadorDialogo:
         Reaproveita estado.esclarecimento (com 2 ou mais candidatas): no turno
         seguinte, a intencao aceita resolve o pendente, como no esclarecimento
         comum. Nao conta como falha nem zera o contador.
+
+        Args:
+            decisao (Decisao): decisao de detectar_pedidos_multiplos.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            Resposta: pergunta "por qual comecamos?" com os assuntos numerados.
         """
         estado.esclarecimento = list(decisao.candidatas)
         estado.data_solta = None
+        # Percorre as candidatas numerando cada assunto ("1) reservas").
         assuntos = "; ".join(
             f"{n}) {NOMES_INTENCOES.get(intencao, intencao)}"
             for n, intencao in enumerate(decisao.candidatas, start=1)
@@ -903,7 +1159,17 @@ class GerenciadorDialogo:
         return Resposta(texto, None, "esclarecimento", decisao.confianca)
 
     def _tratar_decisao(self, decisao: Decisao, estado: EstadoConversa, mensagem: str) -> Resposta:
-        """Transforma a Decisao do modelo em Resposta e atualiza o estado."""
+        """Transforma a Decisao do modelo em Resposta e atualiza o estado.
+
+        Args:
+            decisao (Decisao): decisao (ja ajustada) do classificador.
+            estado (EstadoConversa): estado da conversa.
+            mensagem (str): mensagem original.
+
+        Returns:
+            Resposta: resposta de aceita, esclarecimento, abstencao, fallback
+            ou encaminhamento.
+        """
         if decisao.tipo == "aceita":
             # Aceita: entendeu. Se havia esclarecimento pendente, esta
             # resposta o resolve (seja uma das candidatas ou outro assunto;
@@ -916,6 +1182,7 @@ class GerenciadorDialogo:
             # Nao conta como falha nem zera o contador.
             estado.esclarecimento = list(decisao.candidatas)
             estado.data_solta = None
+            # Percorre as duas candidatas trocando o id pelo nome legivel.
             opcao_1, opcao_2 = (NOMES_INTENCOES.get(i, i) for i in decisao.candidatas)
             texto = self._sortear(self.base["esclarecimento"]).format(
                 opcao_1=opcao_1, opcao_2=opcao_2
@@ -941,8 +1208,17 @@ class GerenciadorDialogo:
         return Resposta(self._sortear(self.base["fallback"]), None, "fallback", decisao.confianca)
 
     def _registrar_falha(self, estado: EstadoConversa, confianca: float | None) -> Resposta | None:
-        """Conta uma falha; devolve o encaminhamento se chegou ao limite."""
+        """Conta uma falha; devolve o encaminhamento se chegou ao limite.
+
+        Args:
+            estado (EstadoConversa): estado da conversa.
+            confianca (float | None): confianca da decisao, repassada a resposta.
+
+        Returns:
+            Resposta | None: encaminhamento humano, ou None abaixo do limite.
+        """
         estado.falhas_seguidas += 1
+        # Chegou ao limite: encaminha e zera o contador.
         if estado.falhas_seguidas >= MAX_FALHAS_SEGUIDAS:
             estado.falhas_seguidas = 0
             estado.encaminhado = True
@@ -971,21 +1247,33 @@ class GerenciadorDialogo:
         - cardapio_alergenicos: com prato, alergenico ou restricao, consulta
           o cardapio da base;
         - sem entidades uteis: respostas_fixas da base.
-        `resolveu` traz as candidatas do esclarecimento que esta resposta
-        encerrou, se houver. `entidades` permite passar entidades ja
-        completadas pela heranca de contexto (senao, sao extraidas da mensagem).
-        `herdar_filtros` soma aos filtros da mensagem os da ultima lista do
-        cardapio (estado.filtros_cardapio).
+
+        Args:
+            intencao (str): intencao aceita.
+            estado (EstadoConversa): estado da conversa.
+            mensagem (str): mensagem original ("" quando nao ha texto util).
+            resolveu (list[str] | None): candidatas do esclarecimento que
+                esta resposta encerrou, se houver.
+            entidades (dict | None): entidades ja completadas pela heranca de
+                contexto (senao, sao extraidas da mensagem).
+            herdar_filtros (bool): soma aos filtros da mensagem os da ultima
+                lista do cardapio (estado.filtros_cardapio).
+
+        Returns:
+            str: texto da resposta.
         """
+        # Reserva: abre o fluxo (ou responde a politica pedida).
         if intencao == "reserva":
             return self._iniciar_reserva(mensagem, estado)
         if entidades is None:
             entidades = extrair_entidades(mensagem, self.agora()) if mensagem else None
 
+        # Horario com data: funcionamento daquele dia.
         if entidades and intencao == "horario_localizacao" and entidades["data"]:
             estado.ultima_data = entidades["data"]
             return self._horario_do_dia(date.fromisoformat(entidades["data"]))
 
+        # Horario sem data: subtemas da base (endereco, estacionamento...).
         if intencao == "horario_localizacao" and mensagem:
             # Import local: chatbot.conhecimento importa deste modulo.
             from chatbot.conhecimento import responder_horario_localizacao
@@ -994,22 +1282,34 @@ class GerenciadorDialogo:
             if texto is not None:
                 return texto
 
+        # Cardapio: consulta pratos, alergenicos, restricoes e filtros.
         if entidades and intencao == "cardapio_alergenicos":
             texto = self._consultar_cardapio(mensagem, entidades, estado, herdar_filtros)
             if texto is not None:
                 return texto
+        # Nada especifico: uma das respostas fixas da intencao.
         return self._sortear(self.respostas_fixas[intencao])
 
     # --- Consultas a base (horario e cardapio) --------------------------------
     # Ficam aqui enquanto nao existe chatbot/conhecimento.py.
 
     def _horario_do_dia(self, dia: date) -> str:
-        """Horario de funcionamento de um dia (ou que esta fechado)."""
+        """Horario de funcionamento de um dia (ou que esta fechado).
+
+        Args:
+            dia (date): data consultada.
+
+        Returns:
+            str: "No sábado (21/11) abrimos no almoço das ... e no jantar das ..."
+            ou "Na segunda-feira (23/11) o restaurante fica fechado."
+        """
         info = self.funcionamento[_CHAVES_DIAS[dia.weekday()]]
         no_dia = _no_dia(dia)
         campos = {"No_dia": no_dia[0].upper() + no_dia[1:], "data": dia.strftime("%d/%m")}
+        # Dia fechado na base.
         if not info["aberto"]:
             return MENSAGENS_CONSULTA["dia_fechado"].format(**campos)
+        # Percorre os turnos do dia (almoco, jantar) que existem e escreve cada um.
         turnos = " e ".join(
             MENSAGENS_CONSULTA["turno"].format(
                 turno=_NOMES_TURNOS[turno], abre=info[turno]["abre"], fecha=info[turno]["fecha"]
@@ -1032,7 +1332,18 @@ class GerenciadorDialogo:
           lista so, com os pratos que passam em todos (_listar_filtrado);
         - pedido do cardapio sem criterio ("quero ver o cardapio"): o
           cardapio inteiro por categoria, com precos.
+
+        Args:
+            mensagem (str): mensagem original.
+            entidades (dict): entidades da mensagem (ou herdadas).
+            estado (EstadoConversa): estado da conversa (ultimo_prato e
+                filtros_cardapio sao atualizados).
+            herdar_filtros (bool): soma os filtros da ultima lista aos novos.
+
+        Returns:
+            str | None: texto da resposta, ou None sem nada util.
         """
+        # Percorre as entidades e mantem so os ids que existem na base.
         pratos = [p for p in entidades["pratos"] if p in self.pratos]
         alergenicos = [a for a in entidades["alergenicos"] if a in self.alergenicos]
         restricoes = [r for r in entidades["restricoes"] if r in _NOMES_RESTRICOES]
@@ -1043,11 +1354,13 @@ class GerenciadorDialogo:
             texto = preprocessar(mensagem)
             pratos = [p for p in pratos if not self._citado_so_pela_restricao(p, restricoes, texto)]
 
+        # Pergunta sobre pratos especificos.
         if pratos:
             # O pronome so aponta para um prato quando a resposta fala de um so.
             estado.ultimo_prato = pratos[0] if len(pratos) == 1 else None
             estado.filtros_cardapio = None
             partes = []
+            # Percorre cada prato citado e monta a resposta sobre ele.
             for id_prato in pratos:
                 # Restricao antes de alergenico: em "o pudim e sem lactose?" o
                 # cliente pergunta pela restricao ("Nao, nao e sem lactose"),
@@ -1060,14 +1373,17 @@ class GerenciadorDialogo:
                     partes.append(self._descrever_prato(id_prato))
             return self._com_aviso(" ".join(partes), alergenicos)
 
+        # Termo que pode ser mais de um prato: pergunta qual.
         if entidades["pratos_ambiguos"]:
             nomes = []
+            # Percorre os termos ambiguos e junta os nomes de todos os candidatos.
             for candidatos in entidades["pratos_ambiguos"].values():
                 nomes += [self.pratos[c]["nome"] for c in candidatos if c in self.pratos]
             return MENSAGENS_CONSULTA["prato_ambiguo"].format(opcoes=_juntar(_unicos(nomes)))
 
         texto = preprocessar(mensagem)
         evitar = bool(_RE_EVITAR.search(texto))
+        # Quer evitar alergenicos: tira da lista os que o cliente libera ("mas como peixe").
         if evitar:
             liberados = self._alergenicos_liberados(mensagem)
             alergenicos = [a for a in alergenicos if a not in liberados]
@@ -1087,15 +1403,18 @@ class GerenciadorDialogo:
             if not filtros["evitar"] and _RE_CONTINUACAO.match(texto):
                 filtros["evitar"] = estado.filtros_cardapio["evitar"]
             filtros = _mesclar_filtros(estado.filtros_cardapio, filtros)
+        # Percorre as restricoes e anota o alergenico que cada uma ja cobre.
         cobertos = {_ALERGENICO_DA_RESTRICAO.get(r) for r in filtros["restricoes"]}
         filtros["alergenicos"] = [a for a in filtros["alergenicos"] if a not in cobertos]
 
         tem_preco = (
             filtros["preco_min"] is not None or filtros["preco_max"] is not None or filtros["ordem"]
         )
+        # Algum criterio de filtro: lista os pratos que passam em todos.
         if filtros["restricoes"] or filtros["alergenicos"] or filtros["categorias"] or tem_preco:
             estado.filtros_cardapio = filtros
             return self._listar_filtrado(**filtros)
+        # Pedido do cardapio sem criterio: cardapio inteiro.
         if _RE_VER_CARDAPIO.search(texto):
             estado.filtros_cardapio = _filtros_vazios()
             return self._cardapio_completo()
@@ -1107,7 +1426,16 @@ class GerenciadorDialogo:
         Responde por chatbot.conhecimento, que monta o roteiro a partir de
         como_chegar.onibus da base (e de outros subtemas citados junto).
         Devolve None se a mensagem nao fala de onibus ate o restaurante.
+
+        Args:
+            mensagem (str): mensagem original.
+            texto (str): mensagem pre-processada.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            Resposta | None: resposta aceita de horario_localizacao, ou None.
         """
+        # Precisa falar de onibus E apontar para o restaurante.
         if not (_RE_ONIBUS.search(texto) and _RE_DESTINO_RESTAURANTE.search(texto)):
             return None
         # Import local: chatbot.conhecimento importa deste modulo.
@@ -1128,10 +1456,20 @@ class GerenciadorDialogo:
         Nao vale quando a mensagem fala de reserva/mesa nem quando cita um
         prato ("quanto custa o pudim?" segue o caminho normal). Continuacao
         curta de uma lista ("e ate 100 reais?") herda os filtros dela.
+
+        Args:
+            mensagem (str): mensagem original.
+            texto (str): mensagem pre-processada.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            Resposta | None: lista filtrada por preco, ou None.
         """
+        # Fala de reserva/mesa: "ate 10 pessoas" nao e preco.
         if _RE_FALA_DE_RESERVA.search(texto):
             return None
         entidades = extrair_entidades(mensagem, self.agora())
+        # Sem faixa de preco, ou citando um prato: segue o caminho normal.
         if not entidades["preco"] or entidades["pratos"] or entidades["pratos_ambiguos"]:
             return None
         herdar = (
@@ -1153,7 +1491,15 @@ class GerenciadorDialogo:
         So quando a mensagem fala de prato/porcao e de um numero de pessoas,
         e nao de reserva/mesa. Se cita pratos ("o pudim serve 2 pessoas?"),
         responde quantas pessoas cada um serve.
+
+        Args:
+            mensagem (str): mensagem original.
+            texto (str): mensagem pre-processada.
+
+        Returns:
+            str | None: texto da resposta, ou None se nao e pergunta de porcao.
         """
+        # Precisa falar de prato/porcao e nao de reserva.
         if not _RE_PORCAO.search(texto) or _RE_FALA_DE_RESERVA.search(texto):
             return None
         entidades = extrair_entidades(mensagem, self.agora())
@@ -1161,10 +1507,14 @@ class GerenciadorDialogo:
         if pessoas is None:
             return None
         citados = list(entidades["pratos"])
+        # Percorre os termos ambiguos e acrescenta todos os candidatos.
         for candidatos in entidades["pratos_ambiguos"].values():
             citados += candidatos
+        # Percorre os citados sem repeticao e mantem os que existem na base.
         citados = [p for p in _unicos(citados) if p in self.pratos]
+        # Pratos citados: diz quantas pessoas cada um serve.
         if citados:
+            # Percorre os pratos citados escrevendo a porcao de cada um.
             return " ".join(
                 MENSAGENS_CONSULTA["porcao_prato"].format(
                     prato=self.pratos[p]["nome"],
@@ -1173,8 +1523,11 @@ class GerenciadorDialogo:
                 for p in citados
             )
         nome = _plural(pessoas, "pessoa", "pessoas")
+        # Percorre o cardapio e separa os pratos com essa porcao.
         pratos = [p for p in self.pratos.values() if p["serve_pessoas"] == pessoas]
+        # Nenhum prato com essa porcao: diz as porcoes que existem.
         if not pratos:
+            # Percorre o cardapio coletando as porcoes distintas.
             porcoes = sorted({p["serve_pessoas"] for p in self.pratos.values()})
             opcoes = " ou ".join(str(n) for n in porcoes) + (" pessoa" if porcoes == [1] else " pessoas")
             return MENSAGENS_CONSULTA["porcao_vazia"].format(pessoas=nome, opcoes=opcoes)
@@ -1187,13 +1540,22 @@ class GerenciadorDialogo:
         Bebidas: a base nao tem a carta, entao indica a equipe. Outro item
         procurado ("tem X?", ate 4 palavras): diz que nao encontrou X no
         cardapio, em vez de uma resposta fixa que desvia do assunto.
+
+        Args:
+            mensagem (str): mensagem original (com acentos).
+            texto (str): mensagem pre-processada.
+
+        Returns:
+            str | None: texto da resposta, ou None.
         """
         restaurante = self.base["restaurante"]
+        # Bebidas: encaminha para a equipe.
         if _RE_BEBIDAS.search(texto):
             return MENSAGENS_CONSULTA["sem_bebidas"].format(
                 whatsapp=restaurante["whatsapp"], telefone=restaurante["telefone"]
             )
         achado = _RE_TERMO_PROCURADO.match(mensagem)
+        # "tem X?" com um termo curto: diz que X nao esta no cardapio.
         if achado:
             termo = achado.group("termo").strip().lower()
             if 0 < len(termo.split()) <= _MAX_PALAVRAS_TERMO:
@@ -1206,21 +1568,33 @@ class GerenciadorDialogo:
         Vale so a oracao com liberacao explicita (no inicio ou no fim) e sem
         nenhuma pista de evitar: na duvida, o alergenico continua evitado
         (por seguranca).
+
+        Args:
+            mensagem (str): mensagem original.
+
+        Returns:
+            set[str]: ids dos alergenicos liberados.
         """
         liberados = set()
         # A pontuacao some no pre-processamento: separa por ela antes.
+        # O laco percorre os trechos entre pontuacoes e pre-processa cada um.
         trechos = [preprocessar(t) for t in _RE_PONTUACAO_ORACOES.split(mensagem)]
+        # Percorre cada oracao de cada trecho (separadas por "mas", "e"...)
+        # procurando uma liberacao explicita.
         for oracao in (o for t in trechos for o in _RE_SEPARA_ORACOES.split(t)):
             oracao = _RE_PERGUNTA_FINAL.sub("", oracao).strip()
             # A pista de evitar e conferida fora da propria liberacao ("nao
             # tenho alergia a peixe" tem "alergia", mas libera o peixe).
             inicio, fim = _RE_LIBERADO_INICIO.search(oracao), _RE_LIBERADO_FIM.search(oracao)
+            # Liberacao no inicio ("como peixe") ou no fim ("peixe eu como");
+            # sem nenhuma, a oracao nao libera nada.
             if inicio:
                 resto = oracao[inicio.end():]
             elif fim:
                 resto = oracao[:fim.start()]
             else:
                 continue
+            # So libera se o resto da oracao nao tem pista de evitar.
             if not _RE_EVITAR.search(resto):
                 liberados.update(extrair_entidades(resto, self.agora())["alergenicos"])
         return liberados
@@ -1246,7 +1620,22 @@ class GerenciadorDialogo:
         - ordem "barato"/"caro": so o mais barato (ou mais caro) de cada categoria.
         Um grupo ("frutos do mar") ja chega expandido em alergenicos; aqui
         so muda o titulo e acrescenta a explicacao do que foi considerado.
+
+        Args:
+            categorias (list[str]): ids de categoria aceitos (vazio = todas).
+            restricoes (list[str]): restricoes que o prato precisa atender.
+            alergenicos (list[str]): ids de alergenicos a evitar ou procurar.
+            grupos (list[str]): termos de grupo citados ("frutos do mar").
+            evitar (bool): True para excluir os alergenicos; False para exigir.
+            preco_min (float | None): preco minimo (inclusivo).
+            preco_max (float | None): preco maximo (inclusivo).
+            ordem (str | None): "barato", "caro" ou None.
+
+        Returns:
+            str: titulo e lista de pratos (ou a mensagem de lista vazia), com
+            as observacoes e o aviso de alergenicos quando couber.
         """
+        # Percorre o cardapio e mantem os pratos que passam em todos os criterios.
         pratos = [
             p for p in self.pratos.values()
             if (not categorias or p["categoria"] in categorias)
@@ -1258,8 +1647,10 @@ class GerenciadorDialogo:
         titulo = self._titulo_lista(
             categorias, restricoes, alergenicos, grupos, evitar, preco_min, preco_max
         )
+        # Com faixa de preco, a lista sai do mais barato ao mais caro.
         if preco_min is not None or preco_max is not None:
             pratos.sort(key=lambda p: p["preco"])  # do mais barato ao mais caro
+        # "mais barato"/"mais caro": fica so o extremo de cada categoria.
         if ordem and pratos:
             pratos = _extremo_por_categoria(pratos, ordem)
             if len(categorias) == 1:
@@ -1271,6 +1662,7 @@ class GerenciadorDialogo:
                     MENSAGENS_CONSULTA[f"ordem_{ordem}_m"] + MENSAGENS_CONSULTA["ordem_por_categoria"]
                 )
             titulo = sufixo[0].upper() + sufixo[1:] if titulo == "Pratos" else f"{titulo} ({sufixo})"
+        # Ha pratos: monta a lista; senao, a mensagem de lista vazia.
         if pratos:
             # Com uma categoria so no pedido, o titulo ja diz qual e.
             com_titulos = len(categorias) != 1
@@ -1290,12 +1682,16 @@ class GerenciadorDialogo:
                 )
 
         partes = []
+        # Evitando um grupo: explica o que o grupo inclui.
         if grupos and evitar:
+            # Percorre cada grupo citado e escreve quais alergenicos ele cobre.
             for grupo in grupos:
                 ids = self._ids_grupo(grupo)
                 partes.append(MENSAGENS_CONSULTA["grupo_considerado"].format(
                     grupo=f"“{grupo}”", itens=_juntar([self._nome_alergenico(a) for a in ids])
                 ))
+            # Percorre os pratos listados: se algum tem peixe e o peixe nao foi
+            # excluido, avisa que a lista pode ser refeita sem peixe.
             if "peixes" not in alergenicos and any(
                 "peixes" in p["alergenicos"] or "peixes" in p.get("pode_conter", []) for p in pratos
             ):
@@ -1310,10 +1706,20 @@ class GerenciadorDialogo:
 
     @staticmethod
     def _passa_alergenicos(prato: dict, alergenicos: list[str], evitar: bool) -> bool:
-        """Sem alergenicos, passa; evitando, nao pode ter nenhum; senao, precisa ter algum."""
+        """Sem alergenicos, passa; evitando, nao pode ter nenhum; senao, precisa ter algum.
+
+        Args:
+            prato (dict): prato da base.
+            alergenicos (list[str]): ids de alergenicos do filtro.
+            evitar (bool): True para excluir; False para exigir.
+
+        Returns:
+            bool: True se o prato passa no filtro de alergenicos.
+        """
         if not alergenicos:
             return True
         presentes = set(prato["alergenicos"])
+        # Evitando: "pode conter" tambem conta como presente (por seguranca).
         if evitar:
             presentes |= set(prato.get("pode_conter", []))
             return not presentes & set(alergenicos)
@@ -1329,12 +1735,29 @@ class GerenciadorDialogo:
         preco_min: float | None = None,
         preco_max: float | None = None,
     ) -> str:
-        """'Pratos principais sem frutos do mar', 'Sobremesas veganas', 'Pratos até R$ 50,00'..."""
+        """'Pratos principais sem frutos do mar', 'Sobremesas veganas', 'Pratos até R$ 50,00'...
+
+        Args:
+            categorias (list[str]): ids de categoria do filtro.
+            restricoes (list[str]): restricoes do filtro.
+            alergenicos (list[str]): ids de alergenicos do filtro.
+            grupos (list[str]): termos de grupo citados.
+            evitar (bool): sentido do filtro de alergenicos.
+            preco_min (float | None): preco minimo.
+            preco_max (float | None): preco maximo.
+
+        Returns:
+            str: titulo da lista, com concordancia de genero.
+        """
+        # Base do titulo: as categorias pedidas, "Opções" ou "Pratos".
         if categorias:
+            # Percorre as categorias pegando o nome no plural de cada uma.
             nomes = [_CATEGORIAS_CARDAPIO[c][0] for c in categorias]
+            # Percorre as categorias seguintes, juntando com "," e "e" no fim.
             titulo = nomes[0] + "".join(
                 (" e " if i == len(nomes) - 1 else ", ") + n.lower() for i, n in enumerate(nomes[1:], 1)
             )
+            # Percorre as categorias: o titulo e feminino se todas forem.
             feminino = all(_CATEGORIAS_CARDAPIO[c][1] for c in categorias)
         elif restricoes and not alergenicos:
             titulo, feminino = "Opções", True
@@ -1342,16 +1765,20 @@ class GerenciadorDialogo:
             titulo, feminino = "Pratos", False
 
         if restricoes:
+            # Percorre as restricoes trocando cada uma pelo adjetivo concordado.
             titulo += " " + _juntar([_ADJETIVOS_RESTRICOES[r][0 if feminino else 1] for r in restricoes])
         if alergenicos:
             # Os ids de um grupo aparecem pelo nome do grupo ("frutos do mar").
+            # O laco percorre cada grupo e cada id que ele cobre.
             do_grupo = {a for g in grupos for a in self._ids_grupo(g)}
+            # Percorre os alergenicos que nao vieram de um grupo, pelo nome.
             nomes = list(grupos) + [self._nome_alergenico(a) for a in alergenicos if a not in do_grupo]
             if evitar:
                 # "Pratos sem glúten e sem frutos do mar" (nao "sem glúten sem").
                 titulo += (" e sem " if restricoes else " sem ") + _juntar(nomes)
             else:
                 titulo += " que levam " + _juntar(nomes)
+        # Faixa de preco: entre, ate ou a partir de.
         if preco_min is not None and preco_max is not None:
             titulo += " " + MENSAGENS_CONSULTA["faixa_entre"].format(
                 minimo=_preco(preco_min), maximo=_preco(preco_max)
@@ -1363,14 +1790,26 @@ class GerenciadorDialogo:
         return titulo
 
     def _ids_grupo(self, grupo: str) -> list[str]:
-        """Ids dos alergenicos de um termo de alergenicos.termos_ambiguos."""
+        """Ids dos alergenicos de um termo de alergenicos.termos_ambiguos.
+
+        Args:
+            grupo (str): termo do grupo ("frutos do mar").
+
+        Returns:
+            list[str]: ids cobertos pelo grupo (vazia se nao existe).
+        """
+        # Percorre os grupos da base ate achar o termo procurado.
         for termo in self.base["alergenicos"].get("termos_ambiguos", []):
             if termo["termo"] == grupo:
                 return termo["ids"]
         return []
 
     def _cardapio_completo(self) -> str:
-        """Cardapio inteiro, por categoria, com precos."""
+        """Cardapio inteiro, por categoria, com precos.
+
+        Returns:
+            str: texto do cardapio completo.
+        """
         lista = self._lista_por_categoria(list(self.pratos.values()), com_titulos=True)
         return MENSAGENS_CONSULTA["cardapio_completo"].format(lista=lista)
 
@@ -1382,13 +1821,24 @@ class GerenciadorDialogo:
            • Ostras in Natura (dúzia) – R$ 59,90
            • ...
         Sem titulos (o pedido ja era de uma categoria so), so as linhas.
+
+        Args:
+            pratos (list[dict]): pratos a listar.
+            com_titulos (bool): se cada bloco comeca com o nome da categoria.
+
+        Returns:
+            str: blocos por categoria (separados por linha em branco quando
+            ha titulos).
         """
         blocos = []
+        # Percorre as categorias na ordem de exibicao, montando um bloco por categoria.
         for categoria, (nome, _) in _CATEGORIAS_CARDAPIO.items():
+            # Percorre os pratos e escreve a linha dos que sao desta categoria.
             linhas = [
                 MENSAGENS_CONSULTA["item_lista"].format(nome=p["nome"], preco=_preco(p["preco"]))
                 for p in pratos if p["categoria"] == categoria
             ]
+            # Categoria sem pratos na lista: nao aparece.
             if not linhas:
                 continue
             if com_titulos:
@@ -1401,24 +1851,52 @@ class GerenciadorDialogo:
 
         "tem prato vegano" cita o prato pelo sinonimo "prato vegano" (pedido
         de lista); "a moqueca de banana e vegana" cita por "moqueca de banana".
+
+        Args:
+            id_prato (str): id do prato reconhecido.
+            restricoes (list[str]): restricoes citadas.
+            texto (str): mensagem pre-processada.
+
+        Returns:
+            bool: True se todos os termos que citaram o prato contem a restricao.
         """
         prato = self.pratos[id_prato]
+        # Percorre as restricoes pegando a raiz de cada uma ("vegan", "sem glute").
         raizes = [preprocessar(_NOMES_RESTRICOES[r])[:-1] for r in restricoes]  # "vegan", "sem glute"
+        # Percorre os sinonimos e o nome do prato (pre-processados) e guarda os
+        # que aparecem na mensagem como palavra inteira.
         citados = [
             termo for termo in map(preprocessar, prato.get("sinonimos", []) + [prato["nome"]])
             if termo and re.search(rf"\b{re.escape(termo)}\b", texto)
         ]
+        # Percorre os termos citados: todos precisam conter alguma das raizes.
         return bool(citados) and all(any(r in termo for r in raizes) for termo in citados)
 
     def _nome_alergenico(self, id_alergenico: str) -> str:
-        """'trigo_gluten' -> 'trigo / glúten'."""
+        """'trigo_gluten' -> 'trigo / glúten'.
+
+        Args:
+            id_alergenico (str): id do alergenico na base.
+
+        Returns:
+            str: nome do alergenico em minusculas.
+        """
         return self.alergenicos[id_alergenico]["nome"].lower()
 
     def _prato_contem(self, id_prato: str, id_alergenico: str) -> str:
-        """Diz se o prato contem, pode conter ou nao contem o alergenico."""
+        """Diz se o prato contem, pode conter ou nao contem o alergenico.
+
+        Args:
+            id_prato (str): id do prato.
+            id_alergenico (str): id do alergenico.
+
+        Returns:
+            str: frase de resposta.
+        """
         prato = self.pratos[id_prato]
         campos = {"prato": prato["nome"], "Prato": prato["nome"],
                   "alergenico": self._nome_alergenico(id_alergenico)}
+        # Na receita, so como traco, ou ausente.
         if id_alergenico in prato["alergenicos"]:
             return MENSAGENS_CONSULTA["contem"].format(**campos)
         if id_alergenico in prato.get("pode_conter", []):
@@ -1426,7 +1904,15 @@ class GerenciadorDialogo:
         return MENSAGENS_CONSULTA["nao_contem"].format(**campos)
 
     def _prato_atende(self, id_prato: str, restricao: str) -> str:
-        """Diz se o prato atende a restricao (campo booleano do prato na base)."""
+        """Diz se o prato atende a restricao (campo booleano do prato na base).
+
+        Args:
+            id_prato (str): id do prato.
+            restricao (str): id da restricao ("vegano", "sem_gluten"...).
+
+        Returns:
+            str: frase de resposta (sim ou nao).
+        """
         prato = self.pratos[id_prato]
         chave = "restricao_sim" if prato.get(restricao) else "restricao_nao"
         return MENSAGENS_CONSULTA[chave].format(
@@ -1434,7 +1920,14 @@ class GerenciadorDialogo:
         )
 
     def _descrever_prato(self, id_prato: str) -> str:
-        """Descricao, porcao, preco e alergenicos de um prato."""
+        """Descricao, porcao, preco e alergenicos de um prato.
+
+        Args:
+            id_prato (str): id do prato.
+
+        Returns:
+            str: descricao completa do prato.
+        """
         prato = self.pratos[id_prato]
         partes = [MENSAGENS_CONSULTA["prato"].format(
             nome=prato["nome"],
@@ -1442,18 +1935,31 @@ class GerenciadorDialogo:
             serve=_plural(prato["serve_pessoas"], "pessoa", "pessoas"),
             preco=_preco(prato["preco"]),
         )]
+        # Lista os alergenicos da receita, ou diz que nao ha nenhum.
         if prato["alergenicos"]:
+            # Percorre os alergenicos do prato trocando o id pelo nome.
             lista = _juntar([self._nome_alergenico(a) for a in prato["alergenicos"]])
             partes.append(MENSAGENS_CONSULTA["prato_alergenicos"].format(lista=lista))
         else:
             partes.append(MENSAGENS_CONSULTA["prato_sem_alergenicos"])
+        # Possiveis tracos (contaminacao cruzada).
         if prato.get("pode_conter"):
+            # Percorre os possiveis tracos trocando o id pelo nome.
             lista = _juntar([self._nome_alergenico(a) for a in prato["pode_conter"]])
             partes.append(MENSAGENS_CONSULTA["prato_pode_conter"].format(lista=lista))
         return " ".join(partes)
 
     def _com_aviso(self, texto: str, alergenicos: list[str]) -> str:
-        """Acrescenta as observacoes dos alergenicos citados e o aviso padrao da base."""
+        """Acrescenta as observacoes dos alergenicos citados e o aviso padrao da base.
+
+        Args:
+            texto (str): texto da resposta.
+            alergenicos (list[str]): ids dos alergenicos citados.
+
+        Returns:
+            str: texto + observacoes + aviso padrao, separados por espaco.
+        """
+        # Percorre os alergenicos citados e coleta a observacao de cada um, se houver.
         observacoes = [
             self.alergenicos[a]["observacao"] for a in alergenicos
             if self.alergenicos[a].get("observacao")
@@ -1461,12 +1967,26 @@ class GerenciadorDialogo:
         return " ".join([texto, *observacoes, self.base["alergenicos"]["aviso_padrao"]])
 
     def _encaminhamento(self, indice: int) -> str:
-        """Mensagem de encaminhamento humano da base."""
+        """Mensagem de encaminhamento humano da base.
+
+        Args:
+            indice (int): _ENCAMINHAR_POR_FALHAS ou _ENCAMINHAR_POR_PEDIDO.
+
+        Returns:
+            str: mensagem correspondente (a ultima, se o indice nao existir).
+        """
         mensagens = self.base["encaminhamento_humano"]
         return mensagens[min(indice, len(mensagens) - 1)]
 
     def _sortear(self, opcoes: list[str]) -> str:
-        """Escolhe uma das variacoes de uma mensagem."""
+        """Escolhe uma das variacoes de uma mensagem.
+
+        Args:
+            opcoes (list[str]): variacoes possiveis.
+
+        Returns:
+            str: a variacao sorteada pelo gerador do gerenciador.
+        """
         return self.aleatorio.choice(opcoes)
 
     # --- Reserva: fluxo -------------------------------------------------------
@@ -1478,18 +1998,30 @@ class GerenciadorDialogo:
 
         Se a mensagem e sobre uma reserva existente (cancelar, alterar,
         atraso), responde a politica da base em vez de abrir uma reserva nova.
-        slots_iniciais: slots ja conhecidos (ex.: a data solta escolhida no
-        esclarecimento); os da propria mensagem tem prioridade sobre eles.
+
+        Args:
+            mensagem (str): mensagem original.
+            estado (EstadoConversa): estado da conversa.
+            slots_iniciais (dict | None): slots ja conhecidos (ex.: a data
+                solta escolhida no esclarecimento); os da propria mensagem
+                tem prioridade sobre eles.
+
+        Returns:
+            str: politica pedida, proxima pergunta ou resumo da reserva.
         """
         texto = preprocessar(mensagem)
+        # Percorre as politicas e regras de reserva; a primeira citada responde
+        # sem abrir uma reserva nova.
         for chave, regex in _RE_POLITICAS:
             if regex.search(texto):
                 return self._regra_reserva(chave)
 
         estado.etapa_reserva = "coletando"
         estado.slots = {}
+        # Percorre os slots iniciais e mantem so os preenchidos.
         novos = {k: v for k, v in (slots_iniciais or {}).items() if v}
         novos.update(self._extrair_slots(mensagem, estado))
+        # Ja ha dados: grava e pergunta o que falta (ou mostra o resumo).
         if novos:
             texto_slots = self._preencher_slots(novos, estado)
             if slots_iniciais:
@@ -1498,14 +2030,23 @@ class GerenciadorDialogo:
         return MENSAGENS_RESERVA["inicio"] + " " + self._pergunta(estado)
 
     def _regra_reserva(self, chave: str) -> str:
-        """Texto de uma politica da base, ou de uma regra montada com os numeros dela."""
+        """Texto de uma politica da base, ou de uma regra montada com os numeros dela.
+
+        Args:
+            chave (str): chave de _RE_POLITICAS.
+
+        Returns:
+            str: texto da politica ou regra.
+        """
         regras = self.regras_reserva
+        # Antecedencia minima e maxima, com a janela de horarios.
         if chave == "regra_antecedencia":
             return MENSAGENS_RESERVA["regra_antecedencia"].format(
                 minimo=_plural(regras["antecedencia_minima_horas"], "hora", "horas"),
                 maximo=_plural(regras["antecedencia_maxima_dias"], "dia", "dias"),
                 janela=regras["janela"]["regra"],
             )
+        # Limites de pessoas e contato para grupos maiores.
         if chave == "regra_pessoas":
             restaurante = self.base["restaurante"]
             return MENSAGENS_RESERVA["regra_pessoas"].format(
@@ -1514,6 +2055,7 @@ class GerenciadorDialogo:
                 whatsapp=restaurante["whatsapp"],
                 telefone=restaurante["telefone"],
             )
+        # Politicas prontas da base (cancelamento, alteracao, atraso).
         return regras[chave]
 
     def _continuar_reserva(self, mensagem: str, texto: str, estado: EstadoConversa) -> Resposta:
@@ -1522,7 +2064,16 @@ class GerenciadorDialogo:
         Ordem: "sim" na confirmacao; slots novos ou corrigidos (sem passar
         pelo classificador); "nao"/qual slot alterar; e, por fim, o
         classificador, para perguntas de outro assunto no meio da reserva.
+
+        Args:
+            mensagem (str): mensagem original.
+            texto (str): mensagem pre-processada.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            Resposta: passo seguinte da reserva ou resposta de outro assunto.
         """
+        # "sim" no resumo: confirma e encerra.
         if estado.etapa_reserva == "confirmando" and _RE_SIM.match(texto):
             estado.falhas_seguidas = 0
             return Resposta(self._registrar_reserva(estado), "reserva", "reserva")
@@ -1535,15 +2086,18 @@ class GerenciadorDialogo:
             decisao = self._ajustar_decisao(classificar(self.modelo, mensagem), mensagem)
             if not (decisao.tipo == "aceita" and decisao.intencao != "reserva"):
                 novos = {"nome": self._formatar_nome(mensagem)}
+        # Slots novos ou corrigidos: grava, valida e segue.
         if novos:
             estado.falhas_seguidas = 0
             return Resposta(self._preencher_slots(novos, estado), "reserva", "reserva")
 
         alterar = self._slot_a_alterar(texto, estado)
+        # "nao" ou "quero mudar X": volta a coletar o slot.
         if alterar is not None:
             estado.falhas_seguidas = 0
             return Resposta(alterar, "reserva", "reserva")
 
+        # Outro assunto no meio da reserva: classificador, sem perder os slots.
         if decisao is None:
             decisao = self._ajustar_decisao(classificar(self.modelo, mensagem), mensagem)
         resposta = self._decisao_no_meio_da_reserva(decisao, estado, mensagem)
@@ -1553,7 +2107,16 @@ class GerenciadorDialogo:
     def _decisao_no_meio_da_reserva(
         self, decisao: Decisao, estado: EstadoConversa, mensagem: str
     ) -> Resposta:
-        """Responde o classificador sem perder os slots e lembra o passo pendente."""
+        """Responde o classificador sem perder os slots e lembra o passo pendente.
+
+        Args:
+            decisao (Decisao): decisao do classificador.
+            estado (EstadoConversa): estado da conversa.
+            mensagem (str): mensagem original.
+
+        Returns:
+            Resposta: resposta do outro assunto seguida do lembrete da reserva.
+        """
         lembrete = self._lembrete(estado)
 
         if decisao.tipo == "aceita":
@@ -1588,9 +2151,15 @@ class GerenciadorDialogo:
     def _slot_a_alterar(self, texto: str, estado: EstadoConversa) -> str | None:
         """Trata "nao" no resumo e pedidos como "quero mudar o horario".
 
-        Devolve o texto da resposta ou None se a mensagem nao e isso.
+        Args:
+            texto (str): mensagem pre-processada.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            str | None: o texto da resposta, ou None se a mensagem nao e isso.
         """
         confirmando = estado.etapa_reserva == "confirmando"
+        # Percorre os slots da reserva conferindo se todos ja estao preenchidos.
         todos_preenchidos = all(slot in estado.slots for slot in SLOTS_RESERVA)
         negou = confirmando and _RE_NAO.match(texto)
         # Depois do "nao", a etapa volta para "coletando" com todos os slots
@@ -1601,18 +2170,28 @@ class GerenciadorDialogo:
         pediu_mudanca = confirmando and _RE_VERBO_ALTERAR.search(texto)
         if not (negou or respondendo_alteracao or pediu_mudanca):
             return None
+        # Percorre os slots alteraveis; o primeiro citado e apagado e perguntado de novo.
         for slot, regex in _RE_SLOT_ALTERAR.items():
             if regex.search(texto):
                 estado.slots.pop(slot, None)
                 estado.etapa_reserva = "coletando"
                 return self._pergunta(estado)
+        # "nao" sem dizer o que mudar: pergunta qual dado alterar.
         if negou:
             estado.etapa_reserva = "coletando"
             return MENSAGENS_RESERVA["o_que_alterar"]
         return None
 
     def _preencher_slots(self, novos: dict, estado: EstadoConversa) -> str:
-        """Grava os slots novos, valida e pergunta o proximo (ou mostra o resumo)."""
+        """Grava os slots novos, valida e pergunta o proximo (ou mostra o resumo).
+
+        Args:
+            novos (dict): slots extraidos da mensagem.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            str: erro de validacao + pergunta, proxima pergunta ou resumo.
+        """
         estado.slots.update(novos)
         acima_do_limite = (novos.get("pessoas") or 0) > self.regras_reserva["max_pessoas"]
         erro = self._validar(estado)
@@ -1628,6 +2207,7 @@ class GerenciadorDialogo:
             # no resumo, corrigindo um dado).
             estado.etapa_reserva = "coletando"
             return erro + " " + self._pergunta(estado)
+        # Todos os slots preenchidos e validos: mostra o resumo.
         if self._slot_pendente(estado) is None:
             estado.etapa_reserva = "confirmando"
             return self._resumo(estado)
@@ -1635,7 +2215,14 @@ class GerenciadorDialogo:
         return self._pergunta(estado)
 
     def _registrar_reserva(self, estado: EstadoConversa) -> str:
-        """Confirma a reserva (simulada: nada e gravado) e encerra o fluxo."""
+        """Confirma a reserva (simulada: nada e gravado) e encerra o fluxo.
+
+        Args:
+            estado (EstadoConversa): estado da conversa com todos os slots.
+
+        Returns:
+            str: mensagem de reserva registrada (com o aviso de simulacao).
+        """
         campos = self._campos_reserva(estado)
         texto = MENSAGENS_RESERVA["registrada"].format(
             politica_atraso=self.regras_reserva["politica_atraso"], **campos
@@ -1650,24 +2237,36 @@ class GerenciadorDialogo:
 
         Respostas curtas so com um numero ("4", "quatro", "20") sao lidas
         de acordo com o slot que esta sendo pedido.
+
+        Args:
+            mensagem (str): mensagem original.
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            dict: slots encontrados ("pessoas", "data", "horario", "nome").
         """
         agora = self.agora()
         entidades = extrair_entidades(mensagem, agora)
         pendente = self._slot_pendente(estado)
 
+        # Percorre as entidades de reserva: se nenhuma veio preenchida, tenta
+        # ler a mensagem como resposta curta ao slot pendente.
         if not any(entidades[k] for k in ("pessoas", "data", "horario", "horario_ambiguo", "nome")):
             if _RE_SO_NUMERO.match(preprocessar(mensagem)) and pendente in ("pessoas", "horario"):
                 # Da a extrair_entidades o contexto da pergunta feita e so
                 # aproveita o slot perguntado ("mesa para Carlos" nao vira nome).
                 contexto = "mesa para" if pendente == "pessoas" else "as"
                 com_contexto = extrair_entidades(f"{contexto} {mensagem}", agora)
+                # Percorre so as chaves do slot perguntado, copiando-as.
                 for chave in ("pessoas",) if pendente == "pessoas" else ("horario", "horario_ambiguo"):
                     entidades[chave] = com_contexto[chave]
 
         novos = {}
+        # Percorre os slots diretos e copia os que vieram preenchidos.
         for slot in ("pessoas", "data", "nome"):
             if entidades[slot]:
                 novos[slot] = entidades[slot]
+        # Horario exato, ou ambiguo resolvido pelo funcionamento do dia.
         if entidades["horario"]:
             novos["horario"] = entidades["horario"]
         elif entidades["horario_ambiguo"]:
@@ -1680,26 +2279,52 @@ class GerenciadorDialogo:
 
         Com a data conhecida, usa o funcionamento daquele dia; sem ela, o de
         qualquer dia aberto. Se nenhuma servir, fica com a da tarde/noite.
+
+        Args:
+            ambiguo (str): as duas leituras separadas por "|".
+            data_iso (str | None): data da reserva, se ja conhecida.
+
+        Returns:
+            str: o horario escolhido ("HH:MM").
         """
         opcoes = ambiguo.split("|")
+        # Com data, so o dia da reserva; sem data, qualquer dia da semana.
         if data_iso:
             dias = [_CHAVES_DIAS[date.fromisoformat(data_iso).weekday()]]
         else:
             dias = list(_CHAVES_DIAS)
+        # Percorre as leituras (manha primeiro); a primeira que cai numa janela
+        # de reserva de algum dos dias considerados vence.
         for opcao in opcoes:
             if any(self._horario_permitido(dia, opcao) for dia in dias):
                 return opcao
         return opcoes[-1]
 
     def _parece_nome(self, mensagem: str, texto: str) -> bool:
-        """Mensagem curta, so com letras, que pode ser um nome ("Murilo")."""
+        """Mensagem curta, so com letras, que pode ser um nome ("Murilo").
+
+        Args:
+            mensagem (str): mensagem original.
+            texto (str): mensagem pre-processada.
+
+        Returns:
+            bool: True se parece um nome e nao e "sim"/"nao".
+        """
         return bool(_RE_PARECE_NOME.match(mensagem.strip())) and not (
             _RE_SIM.match(texto) or _RE_NAO.match(texto)
         )
 
     @staticmethod
     def _formatar_nome(mensagem: str) -> str:
-        """'ana paula' -> 'Ana Paula'."""
+        """'ana paula' -> 'Ana Paula'.
+
+        Args:
+            mensagem (str): nome digitado.
+
+        Returns:
+            str: cada palavra com a inicial maiuscula.
+        """
+        # Percorre as palavras do nome deixando so a inicial maiuscula.
         return " ".join(p[:1].upper() + p[1:].lower() for p in mensagem.split())
 
     # --- Reserva: validacao ---------------------------------------------------
@@ -1709,12 +2334,20 @@ class GerenciadorDialogo:
 
         Ordem: pessoas, data (dia fechado, passado, janela), horario
         (funcionamento do dia) e antecedencia minima.
+
+        Args:
+            estado (EstadoConversa): estado da conversa (slots e encaminhado
+                podem ser alterados).
+
+        Returns:
+            str | None: mensagem do primeiro erro, ou None se tudo e valido.
         """
         slots, regras = estado.slots, self.regras_reserva
         agora = self.agora()
         hoje = agora.date()
 
         pessoas = slots.get("pessoas")
+        # Numero de pessoas dentro dos limites da base.
         if pessoas is not None:
             if pessoas < regras["min_pessoas"]:
                 slots.pop("pessoas")
@@ -1733,6 +2366,7 @@ class GerenciadorDialogo:
                 )
 
         data = date.fromisoformat(slots["data"]) if "data" in slots else None
+        # Data: dia aberto, nao passada e dentro da antecedencia maxima.
         if data is not None:
             limite = hoje + timedelta(days=regras["antecedencia_maxima_dias"])
             erro = None
@@ -1750,6 +2384,7 @@ class GerenciadorDialogo:
                 return erro
 
         horario = slots.get("horario")
+        # Horario: dentro da janela de reserva do dia e com antecedencia minima.
         if data is not None and horario is not None:
             if not self._horario_permitido(_CHAVES_DIAS[data.weekday()], horario):
                 slots.pop("horario")
@@ -1770,24 +2405,48 @@ class GerenciadorDialogo:
 
         Regra da base (reserva.janela): do horario de abertura de cada turno
         ate ultima_reserva_minutos_antes_fechar antes do fechamento.
+
+        Args:
+            chave_dia (str): chave de funcionamento.dias ("sabado").
+
+        Returns:
+            list[tuple[int, int]]: uma faixa por turno (vazia se o dia fecha).
         """
         dia = self.funcionamento[chave_dia]
         if not dia["aberto"]:
             return []
         antes = self.regras_reserva["janela"]["ultima_reserva_minutos_antes_fechar"]
         janelas = []
+        # Percorre os turnos do dia e calcula a faixa de reserva de cada um.
         for turno in _TURNOS:
             if dia.get(turno):
                 janelas.append((_minutos(dia[turno]["abre"]), _minutos(dia[turno]["fecha"]) - antes))
         return janelas
 
     def _horario_permitido(self, chave_dia: str, horario: str) -> bool:
-        """Diz se o horario cai numa faixa de reserva daquele dia."""
+        """Diz se o horario cai numa faixa de reserva daquele dia.
+
+        Args:
+            chave_dia (str): chave de funcionamento.dias.
+            horario (str): horario "HH:MM".
+
+        Returns:
+            bool: True se o horario esta em alguma faixa (limites inclusos).
+        """
         minutos = _minutos(horario)
+        # Percorre as faixas de reserva do dia procurando uma que contenha o horario.
         return any(inicio <= minutos <= fim for inicio, fim in self._janelas_reserva(chave_dia))
 
     def _janelas_texto(self, dia: date) -> str:
-        """'No sábado aceitamos reservas das 11:30 às 14:30 e das 18:30 às 22:30.'"""
+        """'No sábado aceitamos reservas das 11:30 às 14:30 e das 18:30 às 22:30.'
+
+        Args:
+            dia (date): data da reserva.
+
+        Returns:
+            str: frase com as faixas de reserva do dia.
+        """
+        # Percorre as faixas de reserva do dia escrevendo "das X às Y".
         faixas = " e ".join(
             f"das {_hhmm(inicio)} às {_hhmm(fim)}"
             for inicio, fim in self._janelas_reserva(_CHAVES_DIAS[dia.weekday()])
@@ -1799,19 +2458,36 @@ class GerenciadorDialogo:
 
     @staticmethod
     def _slot_pendente(estado: EstadoConversa) -> str | None:
-        """Primeiro slot que falta, na ordem de SLOTS_RESERVA."""
+        """Primeiro slot que falta, na ordem de SLOTS_RESERVA.
+
+        Args:
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            str | None: nome do slot pendente, ou None se todos estao preenchidos.
+        """
+        # Percorre os slots na ordem em que sao pedidos; o primeiro ausente e o pendente.
         for slot in SLOTS_RESERVA:
             if slot not in estado.slots:
                 return slot
         return None
 
     def _pergunta(self, estado: EstadoConversa) -> str:
-        """Pergunta do passo atual: o slot que falta ou a confirmacao."""
+        """Pergunta do passo atual: o slot que falta ou a confirmacao.
+
+        Args:
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            str: pergunta do slot pendente, pedido de confirmacao ou "o que alterar".
+        """
         slot = self._slot_pendente(estado)
+        # Todos preenchidos: confirmacao (no resumo) ou "o que quer alterar?".
         if slot is None:
             if estado.etapa_reserva == "confirmando":
                 return MENSAGENS_RESERVA["confirmar_de_novo"]
             return MENSAGENS_RESERVA["o_que_alterar"]
+        # Horario: inclui as faixas de reserva do dia, se a data ja e conhecida.
         if slot == "horario":
             janelas = ""
             if "data" in estado.slots:
@@ -1820,11 +2496,25 @@ class GerenciadorDialogo:
         return MENSAGENS_RESERVA[f"pergunta_{slot}"]
 
     def _lembrete(self, estado: EstadoConversa) -> str:
-        """Lembra o cliente do passo pendente da reserva."""
+        """Lembra o cliente do passo pendente da reserva.
+
+        Args:
+            estado (EstadoConversa): estado da conversa.
+
+        Returns:
+            str: "Sobre a sua reserva: <pergunta do passo atual>".
+        """
         return MENSAGENS_RESERVA["lembrete"].format(pergunta=self._pergunta(estado))
 
     def _campos_reserva(self, estado: EstadoConversa) -> dict:
-        """Slots formatados para o resumo e a confirmacao."""
+        """Slots formatados para o resumo e a confirmacao.
+
+        Args:
+            estado (EstadoConversa): estado com todos os slots preenchidos.
+
+        Returns:
+            dict: "pessoas", "data" (por extenso), "horario" e "nome".
+        """
         slots = estado.slots
         return {
             "pessoas": _plural(slots["pessoas"], "pessoa", "pessoas"),
@@ -1834,5 +2524,12 @@ class GerenciadorDialogo:
         }
 
     def _resumo(self, estado: EstadoConversa) -> str:
-        """Resumo da reserva pedindo confirmacao."""
+        """Resumo da reserva pedindo confirmacao.
+
+        Args:
+            estado (EstadoConversa): estado com todos os slots preenchidos.
+
+        Returns:
+            str: resumo com os dados e a pergunta "Posso confirmar?".
+        """
         return MENSAGENS_RESERVA["resumo"].format(**self._campos_reserva(estado))

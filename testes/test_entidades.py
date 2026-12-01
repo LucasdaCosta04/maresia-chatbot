@@ -1,6 +1,13 @@
 """Testes da extracao de entidades (chatbot/entidades.py).
 
+Responsabilidade na arquitetura: travam o contrato do extrator por regras,
+que detalha as respostas do cardapio e preenche os slots da reserva:
+pratos (e ambiguidades), alergenicos e grupos, restricoes, categorias,
+preco, pessoas, datas relativas, horario, periodo e nome.
+
 Referencia fixa: segunda-feira, 16/11/2026, 10:00 (America/Sao_Paulo).
+
+Convencao: as funcoes de teste nao retornam valor; falham por assert.
 """
 
 from datetime import datetime
@@ -10,7 +17,9 @@ import pytest
 
 from chatbot.entidades import extrair_entidades
 
+# "Agora" dos testes: datas relativas ("amanha", "sabado") partem daqui.
 REF = datetime(2026, 11, 16, 10, 0, tzinfo=ZoneInfo("America/Sao_Paulo"))
+# Chaves que extrair_entidades sempre devolve.
 CHAVES = {
     "pratos", "pratos_ambiguos", "alergenicos", "grupos_alergenicos", "restricoes",
     "categorias", "preco", "pessoas", "data", "dia_semana", "horario", "horario_ambiguo",
@@ -19,12 +28,21 @@ CHAVES = {
 
 
 def extrair(texto):
+    """Atalho para extrair_entidades com a referencia fixa.
+
+    Args:
+        texto (str): mensagem do cliente.
+
+    Returns:
+        dict: entidades extraidas.
+    """
     return extrair_entidades(texto, referencia=REF)
 
 
 # --- estrutura -------------------------------------------------------------
 
 def test_frase_sem_entidades_devolve_todas_as_chaves_vazias():
+    """Sem entidades, todas as chaves vem vazias ou None."""
     r = extrair("oi, tudo bem?")
     assert set(r) == CHAVES
     assert r == {
@@ -36,10 +54,12 @@ def test_frase_sem_entidades_devolve_todas_as_chaves_vazias():
 
 
 def test_texto_vazio():
+    """Texto vazio ainda devolve todas as chaves."""
     assert set(extrair("")) == CHAVES
 
 
 def test_referencia_padrao_funciona():
+    """Sem referencia, usa o relogio real e ainda reconhece "hoje"."""
     r = extrair_entidades("hoje")
     assert r["data"] is not None
 
@@ -47,28 +67,33 @@ def test_referencia_padrao_funciona():
 # --- pratos ----------------------------------------------------------------
 
 def test_prato_simples_sem_acento():
+    """Prato reconhecido mesmo sem acento e com abreviacao no texto."""
     assert extrair("vcs tem tainha escalada?")["pratos"] == ["tainha_escalada"]
 
 
 def test_sinonimo_mais_longo_vence():
+    """O sinonimo mais longo ("sequencia completa") vence o generico."""
     r = extrair("quero a sequência completa")
     assert r["pratos"] == ["sequencia_camarao_completa"]
     assert r["pratos_ambiguos"] == {}
 
 
 def test_moqueca_generica_e_ambigua():
+    """"moqueca" sozinha pode ser dois pratos: fica como ambigua."""
     r = extrair("Vocês têm MOQUECA?")
     assert r["pratos"] == []
     assert r["pratos_ambiguos"] == {"moqueca": ["moqueca_peixe", "moqueca_banana_palmito"]}
 
 
 def test_moqueca_especifica_nao_e_ambigua():
+    """"moqueca de peixe" identifica um prato so."""
     r = extrair("a moqueca de peixe leva leite de coco?")
     assert r["pratos"] == ["moqueca_peixe"]
     assert r["pratos_ambiguos"] == {}
 
 
 def test_sequencia_generica_e_ambigua():
+    """"sequencia" sozinha e ambigua entre as duas sequencias."""
     r = extrair("quanto custa a sequencia?")
     assert r["pratos_ambiguos"] == {
         "sequencia": ["sequencia_camarao_tradicional", "sequencia_camarao_completa"]
@@ -76,6 +101,7 @@ def test_sequencia_generica_e_ambigua():
 
 
 def test_varios_pratos_em_ordem():
+    """Varios pratos saem na ordem em que aparecem."""
     r = extrair("quero lula a dorê, pudim e cocada")
     assert r["pratos"] == ["lula_a_dore", "pudim_leite", "cocada_forno"]
 
@@ -83,23 +109,27 @@ def test_varios_pratos_em_ordem():
 # --- alergenicos e restricoes ----------------------------------------------
 
 def test_alergenicos_por_sinonimo():
+    """Alergenicos reconhecidos pelos sinonimos da base."""
     r = extrair("tenho alergia a camarão e amendoim")
     assert r["alergenicos"] == ["crustaceos", "amendoim"]
 
 
 def test_termo_de_prato_com_pista_de_alergia_vira_alergenico():
+    """Com pista de alergia, "lula" e alergenico, nao prato."""
     r = extrair("sou alérgico a lula")
     assert r["alergenicos"] == ["moluscos"]
     assert r["pratos"] == []
 
 
 def test_termo_de_prato_sem_pista_vira_prato():
+    """Sem pista de alergia, "lula" e prato."""
     r = extrair("tem lula?")
     assert r["pratos"] == ["lula_a_dore"]
     assert r["alergenicos"] == []
 
 
 def test_alergenico_dentro_do_nome_do_prato_nao_conta():
+    """"leite" no nome "pudim de leite" nao conta como alergenico perguntado."""
     r = extrair("o pudim de leite tem ovo?")
     assert r["pratos"] == ["pudim_leite"]
     assert r["alergenicos"] == ["ovos"]
@@ -113,6 +143,12 @@ def test_alergenico_dentro_do_nome_do_prato_nao_conta():
     ("tem prato vegano?", ["vegano"]),
 ])
 def test_restricoes(texto, esperado):
+    """Restricoes alimentares reconhecidas por varias formas de dizer.
+
+    Args:
+        texto (str): mensagem.
+        esperado (list[str]): ids de restricao esperados.
+    """
     assert extrair(texto)["restricoes"] == esperado
 
 
@@ -130,10 +166,17 @@ def test_restricoes(texto, esperado):
     ("mesa p/ dez", 10),
 ])
 def test_pessoas(texto, esperado):
+    """Numero de pessoas em digitos, por extenso e em expressoes comuns.
+
+    Args:
+        texto (str): mensagem.
+        esperado (int): numero de pessoas esperado.
+    """
     assert extrair(texto)["pessoas"] == esperado
 
 
 def test_horario_e_dia_nao_viram_pessoas():
+    """"pra 20h" e "dia 20" nao sao numero de pessoas."""
     r = extrair("reserva pra 20h dia 20")
     assert r["pessoas"] is None
 
@@ -158,11 +201,19 @@ def test_horario_e_dia_nao_viram_pessoas():
     ("20 de dezembro", "2026-12-20", "domingo"),
 ])
 def test_datas(texto, data, dia):
+    """Datas relativas e absolutas viram data ISO e dia da semana.
+
+    Args:
+        texto (str): mensagem.
+        data (str): data ISO esperada.
+        dia (str): dia da semana esperado.
+    """
     r = extrair(texto)
     assert (r["data"], r["dia_semana"]) == (data, dia)
 
 
 def test_data_invalida():
+    """Data impossivel (31/02) nao e reconhecida."""
     assert extrair("31/02")["data"] is None
 
 
@@ -183,6 +234,12 @@ def test_data_invalida():
     ("hj às oito da noite", "20:00"),
 ])
 def test_horarios(texto, esperado):
+    """Horarios sem ambiguidade viram "HH:MM".
+
+    Args:
+        texto (str): mensagem.
+        esperado (str): horario esperado.
+    """
     r = extrair(texto)
     assert r["horario"] == esperado
     assert r["horario_ambiguo"] is None
@@ -194,6 +251,12 @@ def test_horarios(texto, esperado):
     ("pode ser 9h?", "09:00|21:00"),
 ])
 def test_horario_ambiguo(texto, ambiguo):
+    """Hora de 1 a 11 sem periodo fica ambigua (manha|noite).
+
+    Args:
+        texto (str): mensagem.
+        ambiguo (str): as duas leituras esperadas.
+    """
     r = extrair(texto)
     assert r["horario"] is None
     assert r["horario_ambiguo"] == ambiguo
@@ -206,6 +269,12 @@ def test_horario_ambiguo(texto, ambiguo):
     ("quero reservar", None),
 ])
 def test_periodo(texto, esperado):
+    """Periodo do dia reconhecido ("noite" conta como jantar).
+
+    Args:
+        texto (str): mensagem.
+        esperado (str | None): periodo esperado.
+    """
     assert extrair(texto)["periodo"] == esperado
 
 
@@ -218,6 +287,12 @@ def test_periodo(texto, esperado):
     ("me chamo maria da silva e sou vegana", "Maria da Silva"),
 ])
 def test_nome(texto, esperado):
+    """Nome depois dos gatilhos, com iniciais maiusculas e conectores.
+
+    Args:
+        texto (str): mensagem.
+        esperado (str): nome formatado esperado.
+    """
     assert extrair(texto)["nome"] == esperado
 
 
@@ -228,12 +303,18 @@ def test_nome(texto, esperado):
     "reserva pra minha esposa e eu",
 ])
 def test_nome_falso_positivo(texto):
+    """Datas, periodos, numeros e pronomes depois do gatilho nao viram nome.
+
+    Args:
+        texto (str): mensagem sem nome.
+    """
     assert extrair(texto)["nome"] is None
 
 
 # --- grupos de alergenicos e categorias --------------------------------------
 
 def test_frutos_do_mar_vira_grupo_com_os_ids_da_base():
+    """"sem frutos do mar" vira o grupo e os ids que ele cobre."""
     r = extrair("quero pratos sem frutos do mar, sou alérgico")
     assert r["grupos_alergenicos"] == ["frutos do mar"]
     assert r["alergenicos"] == ["crustaceos", "moluscos"]
@@ -241,6 +322,7 @@ def test_frutos_do_mar_vira_grupo_com_os_ids_da_base():
 
 
 def test_prato_com_frutos_do_mar_no_nome_continua_prato():
+    """"risoto de frutos do mar" e prato, nao o grupo de alergenicos."""
     r = extrair("o risoto de frutos do mar tem glúten?")
     assert r["pratos"] == ["risoto_frutos_mar"]
     assert r["grupos_alergenicos"] == []
@@ -259,6 +341,12 @@ def test_prato_com_frutos_do_mar_no_nome_continua_prato():
     ],
 )
 def test_categorias(texto, categorias):
+    """Categorias do cardapio reconhecidas (inclusive "doce" como sobremesa).
+
+    Args:
+        texto (str): mensagem.
+        categorias (list[str]): ids de categoria esperados.
+    """
     assert extrair(texto)["categorias"] == categorias
 
 
@@ -277,6 +365,12 @@ def test_categorias(texto, categorias):
     ],
 )
 def test_preco(texto, preco):
+    """Faixas e ordem de preco reconhecidas com contexto de dinheiro.
+
+    Args:
+        texto (str): mensagem.
+        preco (dict): faixa/ordem esperada.
+    """
     assert extrair(texto)["preco"] == preco
 
 
@@ -285,12 +379,18 @@ def test_preco(texto, preco):
     ["reserva para até 10 pessoas", "abre até as 20h?", "mais de 10 pessoas", "quanto custa o pudim?"],
 )
 def test_numero_sem_faixa_de_preco_nao_vira_preco(texto):
+    """Numeros sem contexto de dinheiro (ou sem faixa) nao viram preco.
+
+    Args:
+        texto (str): mensagem sem faixa de preco.
+    """
     assert extrair(texto)["preco"] is None
 
 
 # --- frase completa --------------------------------------------------------
 
 def test_frase_completa():
+    """Uma frase de reserva completa preenche todas as entidades certas."""
     r = extrair("mesa pra 4 sábado às 20h em nome de Ana, sou celíaca")
     assert r == {
         "pratos": [],

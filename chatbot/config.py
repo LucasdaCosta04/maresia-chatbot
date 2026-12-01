@@ -1,14 +1,36 @@
-"""Parametros ajustaveis da Maresia (limiares, caminhos e fuso horario)."""
+"""Parametros ajustaveis da Maresia (limiares, caminhos e fuso horario).
+
+Responsabilidade na arquitetura: concentrar num so lugar todas as constantes
+que influenciam o comportamento do chatbot. Os demais modulos (modelo,
+dialogo, entidades, app, treino e avaliacao) importam daqui, entao mudar um
+valor neste arquivo muda o comportamento do sistema inteiro sem tocar em
+nenhuma regra de codigo.
+
+Grupos de parametros:
+- politica de decisao (limiar de confianca, margem, falhas seguidas);
+- caminhos de dados e do modelo treinado;
+- hiperparametros do TF-IDF e da Regressao Logistica;
+- politica de esclarecimento e de pedidos multiplos;
+- limites da API.
+"""
 
 from pathlib import Path
 
+# Raiz do repositorio (pasta acima de chatbot/), base de todos os caminhos.
 _RAIZ = Path(__file__).resolve().parent.parent
 
+# --- Politica de decisao ---
+# Probabilidade minima da intencao mais provavel para a resposta ser aceita.
 LIMIAR_CONFIANCA = 0.45
+# Diferenca minima entre a 1a e a 2a intencao para aceitar sem hesitacao.
 MARGEM_MINIMA = 0.15
+# Falhas de entendimento seguidas antes de oferecer um atendente humano.
 MAX_FALHAS_SEGUIDAS = 2
+# Base de conhecimento (cardapio, funcionamento, reserva e respostas fixas).
 CAMINHO_BASE = _RAIZ / "dados" / "base_conhecimento.json"
+# Pasta onde o modelo treinado e gravado (nao versionada).
 CAMINHO_MODELO = _RAIZ / "modelos"
+# Fuso usado para "hoje", "amanha", "aberto agora" e regras de reserva.
 FUSO_HORARIO = "America/Sao_Paulo"
 
 # --- Dados e modelo ---

@@ -1,7 +1,16 @@
 """Classificador de intencoes da Maresia: TF-IDF + Regressao Logistica.
 
+Responsabilidade na arquitetura: e o mecanismo de IA do chatbot. Recebe a
+mensagem do cliente, estima a probabilidade de cada intencao
+(cardapio_alergenicos, reserva, horario_localizacao, fora_escopo) e aplica a
+politica de decisao, que diz se a intencao e aceita, se a Maresia recusa o
+assunto (abstencao), se pergunta entre duas opcoes (esclarecimento) ou se
+admite que nao entendeu (fallback). O dialogo (dialogo.py) usa essa Decisao
+para montar a resposta.
+
 Fluxo: carregar_dataset -> treinar_modelo -> salvar_modelo. Em uso:
 carregar_modelo -> classificar (prever_probabilidades + decidir).
+Tambem detecta mensagens com mais de um pedido (detectar_pedidos_multiplos).
 """
 
 import csv
@@ -37,13 +46,23 @@ from chatbot.preprocessamento import preprocessar
 # inclusivas (ex.: 0.60 - 0.45 da 0.14999999999999997 em vez de 0.15).
 _TOLERANCIA = 1e-9
 
+# Tipos possiveis de Decisao devolvidos por decidir().
 TIPOS_DECISAO = ("aceita", "abstencao", "esclarecimento", "fallback")
 
 
 def carregar_dataset(caminho=CAMINHO_DATASET) -> tuple[list[str], list[str]]:
-    """Le o CSV de treino (cabecalho frase,intencao) e devolve (frases, intencoes)."""
+    """Le o CSV de treino (cabecalho frase,intencao) e devolve (frases, intencoes).
+
+    Args:
+        caminho (str | Path): caminho do CSV em UTF-8. Padrao: CAMINHO_DATASET.
+
+    Returns:
+        tuple[list[str], list[str]]: frases e rotulos, na mesma ordem do arquivo.
+    """
     frases, intencoes = [], []
     with open(caminho, encoding="utf-8", newline="") as arquivo:
+        # Percorre cada linha do CSV (ja como dicionario pelo cabecalho) e
+        # separa a frase e o rotulo em duas listas paralelas.
         for linha in csv.DictReader(arquivo):
             frases.append(linha["frase"])
             intencoes.append(linha["intencao"])
@@ -58,6 +77,10 @@ def construir_pipeline() -> Pipeline:
     - "caracteres": n-gramas de caracteres dentro das palavras, que toleram
       erros de digitacao ("resevar", "camarao" x "camaroes").
     Os dois aplicam o mesmo preprocessar() antes de vetorizar.
+
+    Returns:
+        Pipeline: etapas "vetorizadores" (FeatureUnion) e "classificador"
+        (LogisticRegression), prontas para fit().
     """
     vetorizadores = FeatureUnion([
         ("palavras", TfidfVectorizer(
@@ -87,14 +110,30 @@ def construir_pipeline() -> Pipeline:
 
 
 def treinar_modelo(frases: list[str], intencoes: list[str]) -> Pipeline:
-    """Treina um pipeline novo com as frases e seus rotulos."""
+    """Treina um pipeline novo com as frases e seus rotulos.
+
+    Args:
+        frases (list[str]): mensagens de exemplo (texto original).
+        intencoes (list[str]): rotulo de cada frase, na mesma ordem.
+
+    Returns:
+        Pipeline: pipeline de construir_pipeline() ja treinado.
+    """
     modelo = construir_pipeline()
     modelo.fit(frases, intencoes)
     return modelo
 
 
 def salvar_modelo(modelo: Pipeline, caminho=ARQUIVO_MODELO) -> Path:
-    """Salva o modelo treinado com joblib, criando a pasta se preciso."""
+    """Salva o modelo treinado com joblib, criando a pasta se preciso.
+
+    Args:
+        modelo (Pipeline): pipeline treinado.
+        caminho (str | Path): arquivo de destino. Padrao: ARQUIVO_MODELO.
+
+    Returns:
+        Path: caminho onde o modelo foi gravado.
+    """
     caminho = Path(caminho)
     caminho.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(modelo, caminho)
@@ -102,8 +141,20 @@ def salvar_modelo(modelo: Pipeline, caminho=ARQUIVO_MODELO) -> Path:
 
 
 def carregar_modelo(caminho=ARQUIVO_MODELO) -> Pipeline:
-    """Carrega o modelo salvo. Erro claro se ele ainda nao foi treinado."""
+    """Carrega o modelo salvo. Erro claro se ele ainda nao foi treinado.
+
+    Args:
+        caminho (str | Path): arquivo .joblib. Padrao: ARQUIVO_MODELO.
+
+    Returns:
+        Pipeline: o pipeline treinado.
+
+    Raises:
+        FileNotFoundError: se o arquivo nao existe (rode python treinar.py).
+    """
     caminho = Path(caminho)
+    # Sem o arquivo, falha com uma mensagem que diz como resolver, em vez do
+    # erro generico do joblib.
     if not caminho.exists():
         raise FileNotFoundError(
             f"Modelo nao encontrado em '{caminho}'. "
@@ -113,8 +164,18 @@ def carregar_modelo(caminho=ARQUIVO_MODELO) -> Pipeline:
 
 
 def prever_probabilidades(modelo: Pipeline, texto: str) -> dict[str, float]:
-    """Devolve {intencao: probabilidade} para o texto (soma 1)."""
+    """Devolve {intencao: probabilidade} para o texto (soma 1).
+
+    Args:
+        modelo (Pipeline): pipeline treinado.
+        texto (str): mensagem original (o pipeline faz o pre-processamento).
+
+    Returns:
+        dict[str, float]: probabilidade de cada intencao conhecida pelo modelo.
+    """
     probabilidades = modelo.predict_proba([texto])[0]
+    # Percorre as classes do modelo junto com as probabilidades previstas,
+    # na mesma ordem, para montar o dicionario intencao -> probabilidade.
     return {
         str(intencao): float(prob)
         for intencao, prob in zip(modelo.classes_, probabilidades)
@@ -125,11 +186,15 @@ def prever_probabilidades(modelo: Pipeline, texto: str) -> dict[str, float]:
 class Decisao:
     """Resultado da politica de decisao sobre as probabilidades do modelo.
 
-    tipo: "aceita", "abstencao", "esclarecimento" ou "fallback".
-    intencao: intencao aceita (ou a mais provavel, nos outros casos).
-    confianca: probabilidade da intencao mais provavel.
-    candidatas: as duas intencoes oferecidas no esclarecimento.
-    probabilidades: todas as probabilidades, para depuracao/interface.
+    Attributes:
+        tipo (str): "aceita", "abstencao", "esclarecimento" ou "fallback".
+        intencao (str | None): intencao aceita (ou a mais provavel, nos
+            outros casos).
+        confianca (float): probabilidade da intencao mais provavel.
+        candidatas (list[str]): as duas intencoes oferecidas no
+            esclarecimento (vazia nos outros tipos).
+        probabilidades (dict[str, float]): todas as probabilidades, para
+            depuracao e para o painel da interface.
     """
 
     tipo: str
@@ -140,13 +205,29 @@ class Decisao:
 
 
 def _maior_ou_igual(valor: float, limite: float) -> bool:
-    """Comparacao inclusiva (>=) tolerante a arredondamento."""
+    """Comparacao inclusiva (>=) tolerante a arredondamento.
+
+    Args:
+        valor (float): valor medido.
+        limite (float): limite minimo.
+
+    Returns:
+        bool: True se valor >= limite, com folga de _TOLERANCIA.
+    """
     return valor >= limite - _TOLERANCIA
 
 
 def decidir(probabilidades: dict[str, float]) -> Decisao:
     """Aplica a politica de decisao, nesta ordem: aceita, abstencao,
-    esclarecimento, fallback."""
+    esclarecimento, fallback.
+
+    Args:
+        probabilidades (dict[str, float]): probabilidade de cada intencao.
+
+    Returns:
+        Decisao: o tipo da decisao, a intencao e a confianca.
+    """
+    # Intencoes da mais provavel para a menos provavel.
     ordenadas = sorted(probabilidades.items(), key=lambda item: item[1], reverse=True)
     top1, prob1 = ordenadas[0]
     prob2 = ordenadas[1][1] if len(ordenadas) > 1 else 0.0
@@ -171,6 +252,7 @@ def decidir(probabilidades: dict[str, float]) -> Decisao:
     # concentram a maior parte da probabilidade e a 2a nao e desprezivel.
     # Ou seja, a mensagem e do dominio, mas o modelo hesita entre duas:
     # perguntar e melhor do que chutar. fora_escopo nunca vira candidata.
+    # O laco percorre as intencoes ordenadas e guarda so as de dominio.
     dominio = [item for item in ordenadas if item[0] != INTENCAO_FORA_ESCOPO]
     if len(dominio) >= 2:
         (intencao_a, prob_a), (intencao_b, prob_b) = dominio[0], dominio[1]
@@ -188,7 +270,15 @@ def decidir(probabilidades: dict[str, float]) -> Decisao:
 
 
 def classificar(modelo: Pipeline, texto: str) -> Decisao:
-    """Atalho: preve as probabilidades do texto e aplica decidir()."""
+    """Atalho: preve as probabilidades do texto e aplica decidir().
+
+    Args:
+        modelo (Pipeline): pipeline treinado.
+        texto (str): mensagem original do cliente.
+
+    Returns:
+        Decisao: resultado da politica de decisao.
+    """
     return decidir(prever_probabilidades(modelo, texto))
 
 
@@ -204,6 +294,7 @@ _RE_SEPARADORES = re.compile(
     r"|\b(?:e\s+tamb[eé]m|al[eé]m\s+disso|e|mas)\b",
     re.IGNORECASE,
 )
+# Uma palavra (sequencia de letras, digitos ou "_"), para contar o tamanho do trecho.
 _RE_PALAVRA = re.compile(r"\w+")
 
 
@@ -213,8 +304,17 @@ def dividir_pedidos(texto: str) -> list[str]:
     Ex.: "quero reservar e também ver o cardápio" ->
     ["quero reservar", "ver o cardápio"]. Trechos com menos de
     MIN_PALAVRAS_PEDIDO palavras sao descartados ("arroz e feijão" -> []).
+
+    Args:
+        texto (str): mensagem original do cliente.
+
+    Returns:
+        list[str]: trechos com tamanho suficiente, na ordem do texto.
     """
+    # Percorre os pedacos separados por pontuacao/conjuncao, limpando espacos
+    # e virgulas das pontas.
     trechos = (trecho.strip(" ,") for trecho in _RE_SEPARADORES.split(texto))
+    # Percorre os trechos limpos e mantem so os que tem palavras suficientes.
     return [t for t in trechos if len(_RE_PALAVRA.findall(t)) >= MIN_PALAVRAS_PEDIDO]
 
 
@@ -226,12 +326,23 @@ def detectar_pedidos_multiplos(modelo: Pipeline, texto: str) -> Decisao | None:
     aceitas (fora_escopo nao conta), devolve uma Decisao de esclarecimento
     com essas intencoes como candidatas, na ordem em que aparecem no texto,
     e as probabilidades do texto inteiro. Senao, devolve None.
+
+    Args:
+        modelo (Pipeline): pipeline treinado.
+        texto (str): mensagem original do cliente.
+
+    Returns:
+        Decisao | None: esclarecimento com as candidatas, ou None se a
+        mensagem tem um pedido so.
     """
     trechos = dividir_pedidos(texto)
+    # Um trecho so (ou nenhum): nao ha como ser pedido multiplo.
     if len(trechos) < 2:
         return None
 
     aceitas = []
+    # Percorre cada trecho da mensagem, classifica-o sozinho e guarda a
+    # intencao de dominio aceita, sem repetir intencoes ja vistas.
     for trecho in trechos:
         decisao = classificar(modelo, trecho)
         if (
@@ -240,6 +351,7 @@ def detectar_pedidos_multiplos(modelo: Pipeline, texto: str) -> Decisao | None:
             and decisao.intencao not in aceitas
         ):
             aceitas.append(decisao.intencao)
+    # Menos de duas intencoes de dominio diferentes: e um pedido so.
     if len(aceitas) < 2:
         return None
 

@@ -2,6 +2,14 @@
 
 /* ==========================================================================
    Maresia | Tempero Açoriano: interface de conversa
+   --------------------------------------------------------------------------
+   Responsabilidade na arquitetura: é o cliente web do chatbot. Envia as
+   mensagens do cliente para a API Flask (app.py), mostra as respostas da
+   Maresia na conversa e desenha o painel "Como a Maresia entendeu", que
+   expõe cada etapa do mecanismo de IA (pré-processamento, probabilidades
+   por intenção, entidades, decisão e contexto da conversa).
+   Nenhuma regra de negócio fica aqui: toda decisão é tomada no servidor.
+   Todo texto vindo do servidor é escapado antes de entrar no HTML.
    ========================================================================== */
 
 /* ---------- Rotas da API (app.py) ---------- */
@@ -108,6 +116,7 @@ const ICONES = {
 };
 
 /* ---------- Elementos da página ---------- */
+// Referências aos elementos de templates/index.html, buscadas uma única vez.
 const el = {
   status: document.getElementById("status"),
   botaoReiniciar: document.getElementById("botao-reiniciar"),
@@ -131,6 +140,7 @@ const el = {
 };
 
 /* ---------- Estado ---------- */
+// Estado da página (só na memória da aba; nada é gravado no navegador).
 const estado = {
   sessaoId: null,   // id devolvido pelo servidor (ou gerado aqui até lá)
   enviando: false,  // trava envios enquanto espera a resposta
@@ -146,15 +156,23 @@ const estado = {
 
 /* ---------- Utilitários ---------- */
 
-/** Id de sessão aleatório; o servidor troca por um próprio se não o conhecer. */
+/**
+ * Id de sessão aleatório; o servidor troca por um próprio se não o conhecer.
+ * @returns {string} UUID do navegador ou, sem suporte, um id com data e aleatório.
+ */
 function novoIdSessao() {
+  // Navegadores modernos geram UUID; os antigos caem no id improvisado abaixo.
   if (window.crypto && typeof window.crypto.randomUUID === "function") {
     return window.crypto.randomUUID();
   }
   return "sessao-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
 }
 
-/** Escapa &, <, >, " e ' para inserir texto com segurança em innerHTML. */
+/**
+ * Escapa &, <, >, " e ' para inserir texto com segurança em innerHTML.
+ * @param {*} texto - Qualquer valor; null/undefined viram "".
+ * @returns {string} Texto com os caracteres especiais de HTML escapados.
+ */
 function escaparHtml(texto) {
   return String(texto ?? "")
     .replace(/&/g, "&amp;")
@@ -169,11 +187,15 @@ function escaparHtml(texto) {
  * - **negrito** → <strong>;
  * - linha em branco → novo parágrafo; quebra simples → <br>.
  * O texto é escapado antes, então nenhum HTML vindo do servidor é executado.
+ * @param {*} texto - Texto da resposta (null/undefined viram "").
+ * @returns {string} HTML com um <p> por parágrafo, ou "" se o texto for vazio.
  */
 function formatarResposta(texto) {
   const normalizado = String(texto ?? "").replace(/\r\n?/g, "\n").trim();
   if (!normalizado) return "";
 
+  // map: percorre cada parágrafo (separado por linha em branco), escapa o
+  // texto, aplica negrito e quebras de linha e embrulha num <p>.
   return normalizado
     .split(/\n{2,}/)
     .map((paragrafo) => {
@@ -189,9 +211,11 @@ function formatarResposta(texto) {
 
 /**
  * Adiciona uma mensagem à conversa e devolve o <li> criado.
- * autor: "bot", "usuario" ou "erro".
  * Mensagens do usuário entram como texto puro; as da Maresia passam por
  * formatarResposta().
+ * @param {string} texto - Conteúdo da mensagem.
+ * @param {"bot"|"usuario"|"erro"} [autor="bot"] - Quem envia (define o estilo).
+ * @returns {HTMLLIElement} O item criado na lista de mensagens.
  */
 function adicionarMensagem(texto, autor = "bot") {
   const item = document.createElement("li");
@@ -200,6 +224,8 @@ function adicionarMensagem(texto, autor = "bot") {
   const balao = document.createElement("div");
   balao.className = "balao";
 
+  // Usuário: textContent (nunca interpreta HTML). Erro: ícone + texto
+  // formatado. Maresia: texto formatado (já escapado em formatarResposta).
   if (autor === "usuario") {
     balao.textContent = texto;
   } else if (autor === "erro") {
@@ -214,7 +240,10 @@ function adicionarMensagem(texto, autor = "bot") {
   return item;
 }
 
-/** Leva a lista de mensagens até a última. */
+/**
+ * Leva a lista de mensagens até a última.
+ * @returns {void}
+ */
 function rolarParaFim() {
   requestAnimationFrame(() => {
     el.mensagens.scrollTop = el.mensagens.scrollHeight;
@@ -223,14 +252,17 @@ function rolarParaFim() {
 
 /**
  * Mostra (ou remove) o indicador "digitando…".
- * Devolve o <li> do indicador quando mostrado.
+ * @param {boolean} [ativo=true] - true mostra; false remove.
+ * @returns {HTMLLIElement|null} O <li> do indicador quando mostrado; null ao remover.
  */
 function mostrarDigitando(ativo = true) {
   const atual = el.mensagens.querySelector(".digitando");
+  // Remover: apaga o indicador, se existir.
   if (!ativo) {
     if (atual) atual.remove();
     return null;
   }
+  // Mostrar: reaproveita o indicador que já está na tela.
   if (atual) return atual;
 
   const item = document.createElement("li");
@@ -247,10 +279,14 @@ function mostrarDigitando(ativo = true) {
 /**
  * Troca as pílulas de sugestão. Uma lista vazia limpa a área
  * (o CSS esconde #sugestoes vazio). Clicar numa pílula envia o texto dela.
+ * @param {string[]} [lista=[]] - Textos das sugestões.
+ * @returns {void}
  */
 function mostrarSugestoes(lista = []) {
   el.sugestoes.replaceChildren();
 
+  // Percorre cada texto de sugestão criando um botão que, ao ser clicado,
+  // coloca o texto no campo e envia o formulário.
   for (const texto of lista) {
     const botao = document.createElement("button");
     botao.type = "button";
@@ -272,6 +308,11 @@ const TEMPO_LIMITE_MS = 15000;
 
 /** Erro de requisição com um texto pronto para mostrar ao cliente. */
 class ErroApi extends Error {
+  /**
+   * @param {string} mensagem - Texto exibido ao cliente.
+   * @param {{status?: number, offline?: boolean}} [opcoes] - Código HTTP e
+   *   se o erro foi de conexão (sem rede, servidor fora do ar ou tempo esgotado).
+   */
   constructor(mensagem, { status = 0, offline = false } = {}) {
     super(mensagem);
     this.name = "ErroApi";
@@ -283,8 +324,15 @@ class ErroApi extends Error {
 /**
  * fetch() + JSON com tempo limite. Devolve o corpo já convertido ou lança
  * ErroApi: offline (rede, servidor ou tempo) ou HTTP (usa o campo "erro" do JSON).
+ * @param {string} url - Rota da API.
+ * @param {{metodo?: string, corpo?: object}} [opcoes] - Método HTTP e corpo
+ *   (enviado como JSON quando informado).
+ * @returns {Promise<object>} O objeto JSON da resposta.
+ * @throws {ErroApi} Em erro de conexão, tempo esgotado, status HTTP de erro
+ *   ou corpo que não é um objeto JSON.
  */
 async function requisitarJson(url, { metodo = "GET", corpo } = {}) {
+  // Sem rede: nem tenta a requisição.
   if (!navigator.onLine) {
     throw new ErroApi("Você está sem conexão com a internet. Verifique a rede e tente de novo.", {
       offline: true,
@@ -295,6 +343,9 @@ async function requisitarJson(url, { metodo = "GET", corpo } = {}) {
   const temporizador = setTimeout(() => controle.abort(), TEMPO_LIMITE_MS);
 
   let resposta;
+  // Requisição assíncrona (fetch) com cancelamento pelo temporizador. Falha
+  // de rede ou tempo esgotado vira ErroApi offline; o finally sempre
+  // desarma o temporizador.
   try {
     resposta = await fetch(url, {
       method: metodo,
@@ -315,12 +366,14 @@ async function requisitarJson(url, { metodo = "GET", corpo } = {}) {
   }
 
   let dados = null;
+  // Corpo da resposta como JSON; se não for JSON, segue com null.
   try {
     dados = await resposta.json();
   } catch {
     dados = null; // corpo vazio ou não-JSON (ex.: página de erro de um proxy)
   }
 
+  // Status HTTP de erro: usa a mensagem do servidor ou uma genérica.
   if (!resposta.ok) {
     const texto =
       (dados && typeof dados.erro === "string" && dados.erro) ||
@@ -330,21 +383,33 @@ async function requisitarJson(url, { metodo = "GET", corpo } = {}) {
     throw new ErroApi(texto, { status: resposta.status });
   }
 
+  // Resposta 2xx sem objeto JSON: trata como inválida.
   if (!dados || typeof dados !== "object") {
     throw new ErroApi("O servidor enviou uma resposta inválida.", { status: resposta.status });
   }
   return dados;
 }
 
-/** Texto e tipo de status para um erro qualquer. */
+/**
+ * Texto e tipo de status para um erro qualquer.
+ * @param {*} erro - Erro capturado.
+ * @param {string} textoPadrao - Texto do status quando não é erro de conexão.
+ * @returns {[string, string]} Par [texto, tipo] para definirStatus().
+ */
 function statusDoErro(erro, textoPadrao) {
   if (erro instanceof ErroApi && erro.offline) return ["Sem conexão", "offline"];
   return [textoPadrao, "erro"];
 }
 
-/** Mostra o erro na conversa (e no console, se for inesperado). */
+/**
+ * Mostra o erro na conversa (e no console, se for inesperado).
+ * @param {*} erro - Erro capturado.
+ * @param {string} textoPadrao - Texto exibido quando o erro não é um ErroApi.
+ * @returns {void}
+ */
 function mostrarErro(erro, textoPadrao) {
   adicionarMensagem(erro instanceof ErroApi ? erro.message : textoPadrao, "erro");
+  // Erro inesperado (não veio da API): registra para depuração, sem dados do cliente.
   if (!(erro instanceof ErroApi)) console.error(erro);
 }
 
@@ -352,14 +417,21 @@ function mostrarErro(erro, textoPadrao) {
 
 /**
  * Atualiza o texto de #status no topo.
- * tipo: "ok", "ocupado", "erro" ou "offline" (vira data-estado, que muda a cor do ponto).
+ * @param {string} texto - Texto exibido.
+ * @param {"ok"|"ocupado"|"erro"|"offline"} [tipo="ok"] - Vira data-estado,
+ *   que muda a cor do ponto.
+ * @returns {void}
  */
 function definirStatus(texto, tipo = "ok") {
   el.status.textContent = texto;
   el.status.dataset.estado = tipo;
 }
 
-/** Liga ou desliga o modo "enviando": trava novos envios e o botão Reiniciar. */
+/**
+ * Liga ou desliga o modo "enviando": trava novos envios e o botão Reiniciar.
+ * @param {boolean} ocupado - true enquanto espera uma resposta.
+ * @returns {void}
+ */
 function definirOcupado(ocupado) {
   estado.enviando = ocupado;
   el.botaoEnviar.disabled = ocupado;
@@ -373,6 +445,7 @@ function definirOcupado(ocupado) {
  * - a altura da aplicação fica só no CSS (100dvh). Não medimos a tela em JS:
  *   visualViewport pode ser menor que a janela (zoom, teclado recém-fechado)
  *   e deixava uma faixa em branco abaixo do rodapé.
+ * @returns {void}
  */
 function ajustarAltura() {
   el.campo.style.height = "auto";
@@ -384,13 +457,19 @@ function ajustarAltura() {
 /**
  * A janela nunca deve rolar (só .mensagens e .painel). O iOS desloca a
  * página ao abrir o teclado mesmo com overflow: hidden; isto desfaz o deslocamento.
+ * @returns {void}
  */
 function manterJanelaNoTopo() {
   if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
 }
 
-/** Foca sem deixar o navegador rolar contêineres para "mostrar" o elemento. */
+/**
+ * Foca sem deixar o navegador rolar contêineres para "mostrar" o elemento.
+ * @param {HTMLElement} elemento - Elemento que recebe o foco.
+ * @returns {void}
+ */
 function focarSemRolar(elemento) {
+  // Navegadores antigos não aceitam a opção preventScroll: foca do jeito simples.
   try {
     elemento.focus({ preventScroll: true });
   } catch {
@@ -404,9 +483,12 @@ function focarSemRolar(elemento) {
  * Envia a mensagem do cliente para POST /api/chat e mostra a resposta.
  * Em caso de erro, mostra um balão .mensagem--erro e devolve o texto ao
  * campo para o cliente poder reenviar.
+ * @param {string} texto - Texto digitado pelo cliente.
+ * @returns {Promise<void>}
  */
 async function enviarMensagem(texto) {
   const mensagem = String(texto ?? "").trim();
+  // Mensagem vazia ou envio em andamento: não faz nada.
   if (!mensagem || estado.enviando) return;
 
   adicionarMensagem(mensagem, "usuario");
@@ -417,6 +499,8 @@ async function enviarMensagem(texto) {
   definirStatus("Maresia está digitando…", "ocupado");
   mostrarDigitando(true);
 
+  // Requisição assíncrona ao POST /api/chat. Erros viram um balão na
+  // conversa; o finally sempre destrava o formulário e devolve o foco.
   try {
     const dados = await requisitarJson(API.chat, {
       metodo: "POST",
@@ -430,6 +514,7 @@ async function enviarMensagem(texto) {
 
     if (typeof atualizarPainel === "function") atualizarPainel(dados, mensagem);
 
+    // Conversa encaminhada a um atendente: o status do topo avisa.
     if (dados.encaminhado) {
       definirStatus("Encaminhado a um atendente", "ocupado");
     } else {
@@ -451,7 +536,10 @@ async function enviarMensagem(texto) {
   }
 }
 
-/** Mostra a saudação e as sugestões iniciais numa conversa vazia. */
+/**
+ * Mostra a saudação e as sugestões iniciais numa conversa vazia.
+ * @returns {void}
+ */
 function mostrarBoasVindas() {
   el.mensagens.replaceChildren();
   if (estado.boasVindas) adicionarMensagem(estado.boasVindas, "bot");
@@ -462,16 +550,21 @@ function mostrarBoasVindas() {
 /**
  * Primeira carga: confere GET /api/saude, abre a sessão com
  * POST /api/reiniciar (que devolve a saudação) e mostra as sugestões.
+ * @returns {Promise<void>}
  */
 async function iniciarConversa() {
   definirStatus("Conectando…", "ocupado");
   definirOcupado(true);
 
+  // Duas requisições assíncronas em sequência (saúde e reinício). Qualquer
+  // falha vira um balão de erro; o finally destrava a interface.
   try {
     const saude = await requisitarJson(API.saude);
+    // Servidor respondeu, mas não está "ok".
     if (saude.status !== "ok") {
       throw new ErroApi("O servidor respondeu, mas ainda não está pronto.", { status: 503 });
     }
+    // Guarda os metadados do modelo para o rodapé do painel.
     if (saude.modelo && typeof saude.modelo === "object") {
       estado.modelo = { limiar: saude.limiar, margem_minima: saude.margem_minima, ...saude.modelo };
     }
@@ -482,6 +575,7 @@ async function iniciarConversa() {
     estado.boasVindas = inicio.resposta || "";
     mostrarBoasVindas();
 
+    // Sem modelo treinado, o chat não responde: avisa como resolver.
     if (saude.modelo_carregado) {
       definirStatus("Online", "ok");
     } else {
@@ -503,12 +597,15 @@ async function iniciarConversa() {
 /**
  * Botão Reiniciar: limpa a sessão no servidor (POST /api/reiniciar),
  * apaga a conversa na tela e volta à saudação.
+ * @returns {Promise<void>}
  */
 async function reiniciarConversa() {
   if (estado.enviando) return;
   definirOcupado(true);
   definirStatus("Reiniciando…", "ocupado");
 
+  // Requisição assíncrona ao POST /api/reiniciar. Em erro, a conversa na
+  // tela é mantida; o finally destrava a interface e devolve o foco.
   try {
     const dados = await requisitarJson(API.reiniciar, {
       metodo: "POST",
@@ -580,7 +677,11 @@ const DECISAO_CONTEXTO = {
   descricao: "A mensagem completou o assunto do turno anterior, então a Maresia herdou a intenção.",
 };
 
-/** Nome legível de uma chave (entidade, contexto ou campo qualquer). */
+/**
+ * Nome legível de uma chave (entidade, contexto ou campo qualquer).
+ * @param {string} chave - Chave vinda do servidor ("dia_semana").
+ * @returns {string} Rótulo conhecido ou a chave com espaços e inicial maiúscula.
+ */
 function nomeCampo(chave) {
   if (NOMES_ENTIDADES[chave]) return NOMES_ENTIDADES[chave];
   if (NOMES_CONTEXTO[chave]) return NOMES_CONTEXTO[chave];
@@ -588,21 +689,37 @@ function nomeCampo(chave) {
   return texto.charAt(0).toUpperCase() + texto.slice(1);
 }
 
-/** "0.8234" → "82%" (ou "—" quando não há número). */
+/**
+ * "0.8234" → "82%" (ou "—" quando não há número).
+ * @param {*} valor - Probabilidade entre 0 e 1.
+ * @returns {string} Percentual arredondado ou "—".
+ */
 function porcentagem(valor) {
   return typeof valor === "number" && Number.isFinite(valor) ? Math.round(valor * 100) + "%" : "—";
 }
 
-/** Converte um valor de entidade/contexto em texto para o painel. */
+/**
+ * Converte um valor de entidade/contexto em texto para o painel.
+ * @param {*} valor - Valor a exibir (texto, número, booleano, lista ou objeto).
+ * @param {string} [chave=""] - Nome do campo (muda a formatação de datas,
+ *   intenções e slots).
+ * @param {object} [grupo={}] - Objeto que contém o campo (para juntar a data
+ *   com o dia da semana).
+ * @returns {string} Texto pronto, ou "" quando não há o que mostrar.
+ */
 function formatarValor(valor, chave = "", grupo = {}) {
+  // Vazio, booleano e lista têm formatos próprios.
   if (valor === null || valor === undefined || valor === "") return "";
   if (typeof valor === "boolean") return valor ? "Sim" : "Não";
   if (Array.isArray(valor)) {
+    // map/filter: formata cada item da lista e descarta os que ficaram vazios.
     return valor.map((item) => formatarValor(item, chave)).filter(Boolean).join(", ");
   }
   if (typeof valor === "object") {
     // {id, nome} de um prato vira só o nome; slots da reserva mostram todos os campos
     if (chave !== "slots" && typeof valor.nome === "string") return valor.nome;
+    // map/filter: percorre cada par [chave, valor] do objeto, formata como
+    // "Rótulo: valor" e descarta os pares vazios.
     return Object.entries(valor)
       .map(([k, v]) => {
         const texto = formatarValor(v, k, valor);
@@ -611,11 +728,13 @@ function formatarValor(valor, chave = "", grupo = {}) {
       .filter(Boolean)
       .join(" · ");
   }
+  // Data ISO (aaaa-mm-dd): vira dd/mm/aaaa, com o dia da semana quando houver.
   if ((chave === "data" || chave === "ultima_data") && /^\d{4}-\d{2}-\d{2}$/.test(valor)) {
     const [ano, mes, dia] = valor.split("-");
     const semana = grupo.dia_semana ? VALORES_LEGIVEIS[grupo.dia_semana] || grupo.dia_semana : "";
     return (semana ? semana + ", " : "") + dia + "/" + mes + "/" + ano;
   }
+  // Campos que guardam o id de uma intenção ou etapa: mostra o rótulo legível.
   if (["etapa_reserva", "assunto", "intencao_anterior", "esclarecimento"].includes(chave)) {
     return ROTULOS_INTENCAO[valor] || VALORES_LEGIVEIS[valor] || nomeCampo(valor);
   }
@@ -627,11 +746,16 @@ function formatarValor(valor, chave = "", grupo = {}) {
  * Preenche uma <ul class="entidades"> com itens {rotulo, valor}.
  * valor pode ser texto ou um nó (ex.: <code>). Lista vazia vira um item
  * .entidades--vazia com textoVazio. Devolve a própria lista.
+ * @param {HTMLUListElement} lista - Lista a preencher (o conteúdo anterior é apagado).
+ * @param {{rotulo: string, valor: (string|Node)}[]} itens - Linhas da lista.
+ * @param {string} [textoVazio="Nenhuma"] - Texto quando não há itens.
+ * @returns {HTMLUListElement} A mesma lista, já preenchida.
  */
 function preencherLista(lista, itens, textoVazio = "Nenhuma") {
   lista.replaceChildren();
   lista.classList.add("entidades");
 
+  // Sem itens: um único item informando que a lista está vazia.
   if (!itens.length) {
     const vazio = document.createElement("li");
     vazio.className = "entidades--vazia";
@@ -640,6 +764,8 @@ function preencherLista(lista, itens, textoVazio = "Nenhuma") {
     return lista;
   }
 
+  // Percorre cada item criando um <li> com o rótulo e o valor (texto
+  // via textContent ou um nó já pronto, nunca HTML cru).
   for (const { rotulo, valor } of itens) {
     const item = document.createElement("li");
     const tipo = document.createElement("span");
@@ -655,14 +781,23 @@ function preencherLista(lista, itens, textoVazio = "Nenhuma") {
   return lista;
 }
 
-/** <code> com o texto (para mostrar frases sem formatação). */
+/**
+ * <code> com o texto (para mostrar frases sem formatação).
+ * @param {string} texto - Conteúdo.
+ * @returns {HTMLElement} Elemento <code> com o texto.
+ */
 function codigo(texto) {
   const elemento = document.createElement("code");
   elemento.textContent = texto;
   return elemento;
 }
 
-/** Parágrafo simples com uma classe opcional. */
+/**
+ * Parágrafo simples com uma classe opcional.
+ * @param {string} texto - Conteúdo.
+ * @param {string} [classe="etapa__descricao"] - Classe CSS do parágrafo.
+ * @returns {HTMLParagraphElement} O parágrafo criado.
+ */
 function paragrafo(texto, classe = "etapa__descricao") {
   const p = document.createElement("p");
   p.className = classe;
@@ -670,20 +805,34 @@ function paragrafo(texto, classe = "etapa__descricao") {
   return p;
 }
 
-/** Lista [ [intencao, prob], ... ] em ordem decrescente, venha como dict ou lista. */
+/**
+ * Lista [ [intencao, prob], ... ] em ordem decrescente, venha como dict ou lista.
+ * @param {object} a - Análise com "probabilidades" (dict) ou "alternativas" (lista).
+ * @returns {Array<[string, number]>} Pares ordenados da maior para a menor probabilidade.
+ */
 function probabilidadesOrdenadas(a) {
   let pares = [];
+  // Prefere o dict de probabilidades; senão, usa a lista de alternativas.
   if (a.probabilidades && typeof a.probabilidades === "object" && !Array.isArray(a.probabilidades)) {
     pares = Object.entries(a.probabilidades);
   } else if (Array.isArray(a.alternativas)) {
+    // map: percorre as alternativas convertendo cada uma no par [intencao, prob].
     pares = a.alternativas.map((alt) => [alt.intencao, alt.probabilidade]);
   }
+  // filter/sort: descarta pares sem intenção ou sem número e ordena do maior para o menor.
   return pares
     .filter(([intencao, prob]) => intencao && typeof prob === "number")
     .sort((x, y) => y[1] - x[1]);
 }
 
-/** Uma barra de probabilidade com a linha tracejada do limiar. */
+/**
+ * Uma barra de probabilidade com a linha tracejada do limiar.
+ * @param {string} intencao - Id da intenção.
+ * @param {number} prob - Probabilidade entre 0 e 1.
+ * @param {number} limiar - Limiar de confiança (posição da linha tracejada).
+ * @param {boolean} escolhida - Destaca a barra da intenção escolhida.
+ * @returns {HTMLDivElement} A barra pronta para inserir no painel.
+ */
 function criarBarra(intencao, prob, limiar, escolhida) {
   const barra = document.createElement("div");
   barra.className = "barra" + (escolhida ? " barra--escolhida" : "");
@@ -727,6 +876,8 @@ function criarBarra(intencao, prob, limiar, escolhida) {
  *   entidades {...}, contexto {...}
  * }
  * Campos ausentes viram um aviso curto na etapa, sem quebrar o painel.
+ * @param {object} a - Análise montada em atualizarPainel().
+ * @returns {void}
  */
 function renderizarAnalise(a) {
   if (!a || typeof a !== "object") return;
@@ -749,7 +900,11 @@ function renderizarAnalise(a) {
   const limiar = typeof a.limiar === "number" ? a.limiar : LIMIAR_PADRAO;
   const pares = probabilidadesOrdenadas(a);
   el.etapaProbabilidades.replaceChildren();
+  // Com probabilidades: uma barra por intenção; sem elas, explica qual
+  // camada respondeu sem o classificador.
   if (pares.length) {
+    // Percorre as intenções da mais para a menos provável, desenhando uma
+    // barra para cada e destacando a intenção escolhida.
     for (const [intencao, prob] of pares) {
       el.etapaProbabilidades.appendChild(criarBarra(intencao, prob, limiar, intencao === a.intencao));
     }
@@ -767,6 +922,8 @@ function renderizarAnalise(a) {
   const entidades = a.entidades && typeof a.entidades === "object" ? a.entidades : null;
   el.etapaEntidades.replaceChildren();
   if (entidades) {
+    // filter/map/filter: percorre cada entidade, descarta as chaves
+    // auxiliares e internas, formata o valor e descarta os vazios.
     const itens = Object.entries(entidades)
       .filter(([chave]) => !CHAVES_AUXILIARES.has(chave) && !chave.startsWith("_"))
       .map(([chave, valor]) => ({ rotulo: nomeCampo(chave), valor: formatarValor(valor, chave, entidades) }))
@@ -803,6 +960,7 @@ function renderizarAnalise(a) {
 
   // 5. Contexto da conversa
   const contexto = a.contexto && typeof a.contexto === "object" ? a.contexto : {};
+  // map/filter: percorre cada campo do contexto, formata o valor e descarta os vazios.
   const itensContexto = Object.entries(contexto)
     .map(([chave, valor]) => ({ rotulo: nomeCampo(chave), valor: formatarValor(valor, chave, contexto) }))
     .filter((item) => item.valor);
@@ -814,12 +972,21 @@ function renderizarAnalise(a) {
   el.etapas.hidden = false;
 }
 
-/** Primeiro valor que não é null/undefined/"" (ou undefined se nenhum). */
+/**
+ * Primeiro valor que não é null/undefined/"" (ou undefined se nenhum).
+ * @param {...*} valores - Candidatos, em ordem de preferência.
+ * @returns {*} O primeiro valor preenchido, ou undefined.
+ */
 function primeiro(...valores) {
+  // find: percorre os candidatos e para no primeiro preenchido.
   return valores.find((v) => v !== null && v !== undefined && v !== "");
 }
 
-/** Objeto simples ou {} (descarta null, listas e outros tipos). */
+/**
+ * Objeto simples ou {} (descarta null, listas e outros tipos).
+ * @param {*} valor - Valor qualquer.
+ * @returns {object} O próprio objeto, ou {} se não for um objeto simples.
+ */
 function objeto(valor) {
   return valor && typeof valor === "object" && !Array.isArray(valor) ? valor : {};
 }
@@ -829,6 +996,9 @@ function objeto(valor) {
  * Lê os campos de nível superior (texto_normalizado, entidades, limiar,
  * probabilidades, contexto, modelo...) e aceita também dados.analise, de
  * versões antigas. Campos nulos ou ausentes ficam de fora, sem "undefined".
+ * @param {object} dados - Corpo JSON devolvido por POST /api/chat.
+ * @param {string} mensagem - Texto enviado (usado se o servidor não o repetir).
+ * @returns {void}
  */
 function atualizarPainel(dados, mensagem) {
   const extra = objeto(dados.analise);
@@ -856,15 +1026,22 @@ function atualizarPainel(dados, mensagem) {
       ...objeto(dados.contexto),
     },
   };
+  // A resposta traz os metadados atuais do modelo: substitui os guardados.
   if (dados.modelo && typeof dados.modelo === "object") estado.modelo = dados.modelo;
 
   renderizarAnalise(analise);
   atualizarInfoModelo(analise.limiar, analise.margem_minima);
 }
 
-/** Rodapé do painel: tipo de modelo, limiar, margem mínima e sessão. */
+/**
+ * Rodapé do painel: tipo de modelo, limiar, margem mínima e sessão.
+ * @param {number} [limiar] - Limiar da resposta (senão, o do modelo ou o padrão).
+ * @param {number} [margemMinima] - Margem mínima da resposta (senão, a do modelo ou a padrão).
+ * @returns {void}
+ */
 function atualizarInfoModelo(limiar, margemMinima) {
   const modelo = objeto(estado.modelo);
+  // Ordem de preferência: valor da resposta, valor do modelo, padrão do config.
   const lim = typeof limiar === "number" ? limiar : typeof modelo.limiar === "number" ? modelo.limiar : LIMIAR_PADRAO;
   const mar = typeof margemMinima === "number"
     ? margemMinima
@@ -877,14 +1054,19 @@ function atualizarInfoModelo(limiar, margemMinima) {
   if (Array.isArray(modelo.intencoes) && modelo.intencoes.length) {
     partes.push(modelo.intencoes.length + " intenções");
   }
+  // Mostra só o começo do id da sessão (suficiente para depuração).
   if (typeof estado.sessaoId === "string" && estado.sessaoId) {
     partes.push("sessão " + estado.sessaoId.slice(0, 8));
   }
   el.infoModelo.textContent = partes.join(" · ");
 }
 
-/** Volta o painel ao estado inicial (antes da primeira mensagem). */
+/**
+ * Volta o painel ao estado inicial (antes da primeira mensagem).
+ * @returns {void}
+ */
 function limparPainel() {
+  // Percorre as cinco caixas de etapa do painel, esvaziando cada uma.
   for (const caixa of [
     el.etapaPreprocessamento,
     el.etapaProbabilidades,
@@ -901,14 +1083,19 @@ function limparPainel() {
 
 /* ---------- Abrir e fechar o painel (gaveta em telas até 1080px) ---------- */
 
+// Consulta de mídia que diz se a tela é estreita (painel vira gaveta).
 const consultaGaveta = window.matchMedia("(max-width: 1080px)");
 
 /**
- * abrir = true abre, false fecha. Cuida do véu, do aria-expanded e do foco.
- * focar = false não move o foco (usado na abertura automática, no carregamento).
+ * Abre ou fecha o painel. Cuida do véu, do aria-expanded e do foco.
+ * @param {boolean} abrir - true abre, false fecha.
+ * @param {boolean} [focar=true] - false não move o foco (usado na abertura
+ *   automática, no carregamento).
+ * @returns {void}
  */
 function abrirPainel(abrir, focar = true) {
   const aberto = el.painel.classList.contains("painel--aberto");
+  // Já está no estado pedido: nada a fazer.
   if (abrir === aberto) return;
 
   el.painel.classList.toggle("painel--aberto", abrir);
@@ -916,6 +1103,8 @@ function abrirPainel(abrir, focar = true) {
   el.botaoPainel.setAttribute("aria-expanded", String(abrir));
 
   if (!focar) return;
+  // Ao abrir, o foco vai para o botão de fechar; ao fechar, volta ao botão
+  // que abre o painel (só se o foco estava dentro dele).
   if (abrir) {
     focarSemRolar(el.botaoFecharPainel);
   } else if (el.painel.contains(document.activeElement)) {
@@ -923,13 +1112,17 @@ function abrirPainel(abrir, focar = true) {
   }
 }
 
-/** Desktop (> 1080px): painel aberto ao lado da conversa. Celular: gaveta fechada. */
+/**
+ * Desktop (> 1080px): painel aberto ao lado da conversa. Celular: gaveta fechada.
+ * @returns {void}
+ */
 function abrirPainelConformeTela() {
   abrirPainel(!consultaGaveta.matches, false);
 }
 
 /* ---------- Ouvintes de eventos ---------- */
 
+// Envio do formulário: impede o recarregamento da página e manda a mensagem.
 el.formulario.addEventListener("submit", (evento) => {
   evento.preventDefault();
   enviarMensagem(el.campo.value);
@@ -942,8 +1135,10 @@ el.campo.addEventListener("keydown", (evento) => {
   if (!estado.enviando) el.formulario.requestSubmit();
 });
 
+// O campo cresce conforme o texto.
 el.campo.addEventListener("input", ajustarAltura);
 
+// Redimensionamento da janela, teclado virtual e rolagem acidental da página.
 window.addEventListener("resize", ajustarAltura);
 if (window.visualViewport) window.visualViewport.addEventListener("resize", ajustarAltura);
 window.addEventListener("scroll", manterJanelaNoTopo, { passive: true });
@@ -951,6 +1146,7 @@ window.addEventListener("scroll", manterJanelaNoTopo, { passive: true });
 // Ao cruzar 1080px: no desktop o painel volta aberto; no celular a gaveta fecha.
 consultaGaveta.addEventListener("change", abrirPainelConformeTela);
 
+// Botões de reiniciar, abrir/fechar o painel e o véu (clique fora da gaveta).
 el.botaoReiniciar.addEventListener("click", reiniciarConversa);
 el.botaoPainel.addEventListener("click", () => {
   abrirPainel(!el.painel.classList.contains("painel--aberto"));
@@ -958,12 +1154,14 @@ el.botaoPainel.addEventListener("click", () => {
 el.botaoFecharPainel.addEventListener("click", () => abrirPainel(false));
 el.veu.addEventListener("click", () => abrirPainel(false));
 
+// Esc fecha o painel quando ele está aberto.
 document.addEventListener("keydown", (evento) => {
   if (evento.key === "Escape" && el.painel.classList.contains("painel--aberto")) {
     abrirPainel(false);
   }
 });
 
+// Queda e volta da conexão atualizam o status do topo.
 window.addEventListener("offline", () => definirStatus("Sem conexão", "offline"));
 window.addEventListener("online", () => {
   if (!estado.enviando) definirStatus("Online", "ok");

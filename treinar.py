@@ -1,5 +1,10 @@
 """Treina o classificador de intenções da Maresia e salva o modelo em modelos/.
 
+Responsabilidade na arquitetura: é a etapa offline do mecanismo de IA. Lê o
+dataset rotulado, mede o desempenho do classificador com validação cruzada
+(sem vazamento entre treino e teste), mostra o relatório por intenção e grava
+o modelo final que o servidor (app.py) e a avaliação (avaliar.py) carregam.
+
 Uso:
     python treinar.py
 
@@ -29,13 +34,22 @@ def _formatar_matriz(matriz, rotulos: list[str]) -> str:
     """Monta a matriz de confusão como texto, com os nomes das intenções.
 
     Linhas = intenção real; colunas = intenção prevista.
+
+    Args:
+        matriz (numpy.ndarray): matriz quadrada de contagens.
+        rotulos (list[str]): nomes das intenções, na ordem das linhas/colunas.
+
+    Returns:
+        str: tabela alinhada, pronta para imprimir no terminal.
     """
     largura_rotulo = max(len(r) for r in rotulos)
     largura_celula = max(largura_rotulo, max(len(str(v)) for v in matriz.flat))
+    # Percorre os rótulos montando o cabeçalho das colunas, alinhado à direita.
     cabecalho = " " * largura_rotulo + " | " + " ".join(
         r.rjust(largura_celula) for r in rotulos
     )
     linhas = [cabecalho, "-" * len(cabecalho)]
+    # Percorre cada intenção real junto com a sua linha de contagens.
     for rotulo, valores in zip(rotulos, matriz):
         linhas.append(
             rotulo.ljust(largura_rotulo) + " | "
@@ -51,6 +65,11 @@ def metricas_por_intencao(intencoes: list[str], previstas, rotulos: list[str]) -
     (cross_val_predict); rotulos: ordem das intenções na saída e nas linhas e
     colunas da matriz. Valores arredondados em 4 casas para a saída ser estável.
 
+    Args:
+        intencoes (list[str]): rótulos reais de cada frase.
+        previstas (Sequence[str]): rótulo previsto para cada frase.
+        rotulos (list[str]): ordem das intenções na saída.
+
     Returns:
         {"por_intencao": {intencao: {"precisao", "recall", "f1", "suporte"}},
          "matriz_confusao": {"rotulos": [...], "valores": [[...], ...]}}
@@ -59,6 +78,7 @@ def metricas_por_intencao(intencoes: list[str], previstas, rotulos: list[str]) -
     precisao, recall, f1, suporte = precision_recall_fscore_support(
         intencoes, previstas, labels=rotulos, zero_division=0
     )
+    # Percorre cada intenção junto com as suas quatro métricas.
     por_intencao = {
         rotulo: {
             "precisao": round(float(p), 4),
@@ -80,9 +100,24 @@ def treinar(
     caminho_saida=ARQUIVO_MODELO,
     verbose: bool = True,
 ) -> dict:
-    """Valida, treina e salva o classificador. Devolve um dict de métricas."""
+    """Valida, treina e salva o classificador. Devolve um dict de métricas.
+
+    Args:
+        caminho_dataset (str | Path): CSV de treino. Padrão: CAMINHO_DATASET.
+        caminho_saida (str | Path): arquivo .joblib de saída. Padrão: ARQUIVO_MODELO.
+        verbose (bool): se True, imprime o relatório no terminal.
+
+    Returns:
+        dict: "acuracia_media", "acuracia_desvio", "f1_macro",
+        "por_intencao", "matriz_confusao", "n_frases" e "caminho_modelo".
+    """
 
     def mostrar(texto: str = "") -> None:
+        """Imprime o texto só quando verbose é True.
+
+        Args:
+            texto (str): linha a imprimir.
+        """
         if verbose:
             print(texto)
 
@@ -91,6 +126,7 @@ def treinar(
     contagem = Counter(intencoes)
     mostrar(f"Dataset: {caminho_dataset}")
     mostrar(f"Total de frases: {len(frases)}")
+    # Percorre as intenções em ordem alfabética mostrando quantas frases cada uma tem.
     for intencao, quantidade in sorted(contagem.items()):
         mostrar(f"  {intencao}: {quantidade}")
 
@@ -116,6 +152,7 @@ def treinar(
 
     mostrar()
     mostrar(f"Validação cruzada estratificada ({FOLDS_VALIDACAO} folds)")
+    # Percorre a acurácia de cada fold, formatando com 3 casas.
     mostrar(
         "  Acurácia por fold: "
         + ", ".join(f"{a:.3f}" for a in acuracias)
@@ -145,6 +182,7 @@ def treinar(
     }
 
 
+# Execução direta: treina com os caminhos padrão e informa onde o modelo ficou.
 if __name__ == "__main__":
     metricas = treinar()
     print()
