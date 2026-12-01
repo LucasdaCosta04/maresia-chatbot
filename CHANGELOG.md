@@ -7,6 +7,22 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+### Adicionado
+
+- Dataset v1.6: +12 frases curtas de horário ("qual o horário?", "qual o expediente?"), que eram recusadas.
+- Roteiro de ônibus na base (`como_chegar.onibus`) e regra no diálogo para "como chego de ônibus?".
+- `testes/test_integracao.py`: testes de ponta a ponta com o classificador real e pela API.
+- `resultados/metricas_completas.json`: precisão, recall e F1 por intenção, matriz de confusão da
+  validação cruzada, taxas de recusa, fallback, esclarecimento e encaminhamento, e análise das falhas.
+
+### Alterado
+
+- `treinar.py` devolve as métricas por intenção e a matriz de confusão.
+- `avaliar.py` registra o encaminhamento de cada caso e grava a análise de falhas em `matriz_testes.md`.
+- `scripts/checar_base.py` deixa de bloquear "ônibus" na base (o tema continua fora do treino).
+- `resultados/` regenerado com o dataset v1.6.
+- README: números atualizados, seção "Avaliação e métricas", estrutura completa e contribuições da equipe.
+
 ## [v1.1] - 2026-11-20
 
 Documentação e ferramentas de desenvolvimento. O comportamento do chatbot, da

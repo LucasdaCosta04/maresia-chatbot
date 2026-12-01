@@ -271,6 +271,17 @@ _RE_CONTATO = re.compile(
     r"\b(?:telefones?|fone|celular|ligar|ligo|liga|ligacao|whats\w*|zap|zapzap|contatos?)\b"
 )
 
+# Onibus ate o restaurante. "onibus" fica fora do treino de proposito (tema
+# reservado, ver dados/LEIAME_dados.md), entao o classificador nao reconhece
+# a pergunta: esta regra responde com como_chegar.onibus da base. Exige que a
+# mensagem aponte para o restaurante (chegar, ai, restaurante...), para que um
+# trajeto qualquer pela cidade ("onibus do TICEN ate a UFSC") continue sendo
+# decidido pelo classificador (fora_escopo).
+_RE_ONIBUS = re.compile(r"\b(?:onibus|transporte (?:publico|coletivo))\b")
+_RE_DESTINO_RESTAURANTE = re.compile(
+    r"\b(?:cheg\w*|restaurante|tempero|voces|ai|aqui|santo antonio)\b"
+)
+
 # Palavras de cortesia que podem acompanhar um comando curto.
 _EXTRAS = r"(?:por favor|isso|tudo|entao|ai|ok|ah|pode|maresia|tudo bem|tudo bom)"
 
@@ -629,6 +640,11 @@ class GerenciadorDialogo:
         if escolhida is not None:
             texto_resposta = self._resolver_esclarecimento(escolhida, estado, mensagem)
             return Resposta(texto_resposta, escolhida, "aceita")
+
+        # "como chego de onibus?": roteiro de transporte publico da base.
+        resposta_onibus = self._consultar_onibus(mensagem, texto, estado)
+        if resposta_onibus is not None:
+            return resposta_onibus
 
         # "tem prato para 2 pessoas?": porcao do cardapio, nao reserva.
         texto_porcao = self._consultar_porcao(mensagem, texto)
@@ -1084,6 +1100,27 @@ class GerenciadorDialogo:
             estado.filtros_cardapio = _filtros_vazios()
             return self._cardapio_completo()
         return self._fora_do_cardapio(mensagem, texto)
+
+    def _consultar_onibus(self, mensagem: str, texto: str, estado: EstadoConversa) -> Resposta | None:
+        """Pergunta de como chegar de onibus ao restaurante (ver _RE_ONIBUS).
+
+        Responde por chatbot.conhecimento, que monta o roteiro a partir de
+        como_chegar.onibus da base (e de outros subtemas citados junto).
+        Devolve None se a mensagem nao fala de onibus ate o restaurante.
+        """
+        if not (_RE_ONIBUS.search(texto) and _RE_DESTINO_RESTAURANTE.search(texto)):
+            return None
+        # Import local: chatbot.conhecimento importa deste modulo.
+        from chatbot.conhecimento import responder_horario_localizacao
+
+        texto_resposta = responder_horario_localizacao(mensagem, self.base, self.agora())
+        if texto_resposta is None:
+            return None
+        estado.falhas_seguidas = 0
+        estado.esclarecimento = None
+        estado.data_solta = None
+        estado.assunto_anterior = "horario_localizacao"
+        return Resposta(texto_resposta, "horario_localizacao", "aceita")
 
     def _consultar_preco(self, mensagem: str, texto: str, estado: EstadoConversa) -> Resposta | None:
         """Pergunta com faixa ou ordem de preco: lista do cardapio filtrada.

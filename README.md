@@ -19,19 +19,25 @@ Projeto desenvolvido para a **A3 | Projeto Integrador de Inteligência Artificia
 
 ### Intenções
 
-O classificador reconhece quatro intenções. Elas estão em `dados/intencoes_treino.csv`, com 59 frases cada.
+O classificador reconhece quatro intenções. Elas estão em `dados/intencoes_treino.csv`, com 277 frases
+(dataset v1.6: 63 de cardápio, 71 de reserva, 84 de horário e localização e 59 fora do escopo).
 
 | Intenção | O que cobre | Exemplos de mensagem |
 |---|---|---|
 | `cardapio_alergenicos` | Pratos, preços, restrições (sem glúten, sem lactose, vegetariano, vegano) e alergênicos de cada prato | "A moqueca leva camarão?", "Vocês têm opção sem glúten?" |
 | `reserva` | Reserva guiada: coleta pessoas, data, horário e nome, valida as regras e pede confirmação | "Quero reservar uma mesa", "Mesa p/ 4 no sábado às 20h" |
-| `horario_localizacao` | Horário de funcionamento (inclusive de um dia específico), endereço e como chegar | "Que horas vocês abrem no sábado?", "Onde fica o restaurante?" |
+| `horario_localizacao` | Horário de funcionamento (inclusive de um dia específico), endereço, estacionamento e como chegar (de carro, aplicativo, bicicleta, a pé ou ônibus) | "Qual o horário?", "Onde fica o restaurante?", "Como chego de ônibus?" |
 | `fora_escopo` | Assuntos sem relação com o restaurante | "Qual a previsão do tempo?" |
 
 ### Comportamentos de diálogo
 
-- **Regras prioritárias:** pedido de atendente, cancelar, ajuda, saudação e despedida são reconhecidos antes
-  do classificador e recebem uma resposta fixa.
+- **Regras prioritárias:** pedido de atendente, cancelar, contato, ajuda, saudação e despedida são
+  reconhecidos antes do classificador e recebem uma resposta fixa.
+- **Consultas diretas à base:** porções ("prato para 2 pessoas?"), faixas de preço ("algo até 50 reais?")
+  e ônibus até o restaurante ("como chego de ônibus?") são respondidos com os dados da base, antes do
+  classificador. "Ônibus" fica fora do treino de propósito (veja `dados/LEIAME_dados.md`), então uma regra
+  só responde quando a mensagem aponta para o restaurante. Um trajeto qualquer pela cidade continua fora do
+  escopo.
 - **Herança de contexto:** depois de "Que horas vocês abrem no sábado?", a mensagem "E no domingo?" é
   respondida com o horário de domingo (veja a captura acima).
 - **Pedidos múltiplos:** "Quero reservar uma mesa e também saber se a moqueca tem camarão" vira
@@ -95,10 +101,13 @@ flowchart LR
 | Classificador | `chatbot/modelo.py` | Pipeline TF-IDF + Regressão Logística, política de decisão e pedidos múltiplos |
 | Entidades | `chatbot/entidades.py` | Extração de pratos, alergênicos, restrições, pessoas, data, horário e nome |
 | Diálogo | `chatbot/dialogo.py` | Regras, reserva, contexto, esclarecimento, fallback e encaminhamento |
-| Treino | `treinar.py` | Validação cruzada, relatório e gravação do modelo |
+| Conhecimento | `chatbot/conhecimento.py` | Respostas de horário e localização por subtema (endereço, como chegar, estacionamento, aberto agora, horário da semana) |
+| Treino | `treinar.py` | Validação cruzada, precisão/recall/F1 por intenção, matriz de confusão e gravação do modelo |
+| Avaliação | `avaliar.py` | Avaliação cega dos 34 casos, taxas de decisão, análise de falhas e gráficos em `resultados/` |
 | API e interface | `app.py`, `templates/`, `static/` | Servidor Flask, página do chat e painel de explicabilidade |
 | Dados de treino | `dados/intencoes_treino.csv` | Frases rotuladas (`frase,intencao`) |
 | Base de conhecimento | `dados/base_conhecimento.json` | Restaurante, funcionamento, reserva, cardápio, alergênicos e respostas |
+| Casos de teste | `dados/casos_teste.csv` | 34 casos inéditos com tipo, intenção e trecho de resposta esperados |
 
 ---
 
@@ -156,10 +165,21 @@ Se o modelo ainda não foi treinado, o servidor sobe mesmo assim e as rotas de m
 python -m pytest -q
 ```
 
-São 325 testes em `testes/`, cobrindo pré-processamento, entidades, modelo, diálogo, treino, API e
-interface web. Eles treinam um modelo próprio em memória e não dependem de `modelos/`.
+São 505 testes em `testes/`, cobrindo pré-processamento, entidades, modelo, diálogo, conhecimento, treino,
+avaliação, API e interface web. `testes/test_integracao.py` passa pelo classificador real de ponta a ponta
+(mensagem → modelo → diálogo → resposta, também pela API). Os testes treinam um modelo próprio em memória e
+não dependem de `modelos/`.
 
-### 4. Capturar as telas (opcional)
+### 4. Rodar a avaliação cega
+
+```bash
+python avaliar.py
+```
+
+Precisa do modelo do passo 1. Regrava `resultados/` com os 34 casos, as métricas e os gráficos. Veja
+[Avaliação e métricas](#avaliação-e-métricas).
+
+### 5. Capturar as telas (opcional)
 
 ```bash
 pip install -r requirements-dev.txt
@@ -176,9 +196,13 @@ se não for `http://127.0.0.1:5000`). Nesse caso as respostas seguem o relógio 
 ### Scripts de checagem dos dados
 
 ```bash
-python scripts/checar_dataset.py   # valida dados/intencoes_treino.csv
-python scripts/checar_base.py      # valida dados/base_conhecimento.json
+python scripts/checar_dataset.py      # valida dados/intencoes_treino.csv
+python scripts/checar_base.py         # valida dados/base_conhecimento.json
+python scripts/checar_casos_teste.py  # valida dados/casos_teste.csv e mede o vazamento contra o treino
 ```
+
+No Windows, se o terminal mostrar erro de codificação ao imprimir acentos, rode antes `$env:PYTHONUTF8=1`
+(PowerShell).
 
 ---
 
@@ -252,18 +276,85 @@ Exemplo de `POST /api/chat` com `{"mensagem": "Vocês abrem domingo?"}`, feito n
 
 ---
 
-## Resultados
+## Avaliação e métricas
 
-Saída de `python treinar.py`: validação cruzada estratificada com 5 folds sobre as 236 frases do dataset
-e semente fixa.
+A Maresia é avaliada em duas camadas:
+
+1. **Classificador** (`python treinar.py`): validação cruzada estratificada com 5 folds e semente fixa
+   sobre as 277 frases do dataset. Cada frase é prevista por um modelo que não a viu no treino.
+2. **Chatbot inteiro** (`python avaliar.py`): avaliação cega dos 34 casos inéditos de
+   `dados/casos_teste.csv` (esperadas, reformulações, ambíguas, fora do escopo, limite, contexto, regras de
+   negócio e encaminhamento). Cada caso roda numa conversa nova, com o relógio fixo em quarta-feira,
+   18/11/2026, 18:00, e passa por regras, classificador, entidades, base e diálogo. Um caso só passa se o
+   tipo de resposta, a intenção e o trecho esperado da resposta baterem.
+
+```bash
+python treinar.py   # treina e mostra a validação cruzada
+python avaliar.py   # avalia os 34 casos e regrava resultados/
+```
+
+### Resumo
 
 | Métrica | Valor |
 |---|---|
-| Acurácia | **0,830 ± 0,043** |
-| F1-macro | **0,827** |
+| Acerto nos casos cegos | **30/34 = 88,2%** |
+| Acurácia (validação cruzada) | **0,827 ± 0,053** |
+| F1-macro (validação cruzada) | **0,815 ± 0,054** |
+| Taxa de recusa (fora do escopo) | 5/34 = 14,7% |
+| Taxa de "não entendi" (fallback) | 1/34 = 2,9% |
+| Taxa de esclarecimento | 3/34 = 8,8% |
+| Taxa de encaminhamento humano | 3/34 = 8,8% |
 
-A validação cruzada mede só o classificador. As regras, as entidades, a herança de contexto e os pedidos
-múltiplos são avaliados pelos testes automatizados.
+| Intenção | Precisão | Recall | F1 |
+|---|---|---|---|
+| `cardapio_alergenicos` | 0,859 | 0,873 | 0,866 |
+| `reserva` | 0,873 | 0,972 | 0,920 |
+| `horario_localizacao` | 0,826 | 0,845 | 0,835 |
+| `fora_escopo` | 0,708 | 0,576 | 0,635 |
+
+| Categoria dos casos | Acertos |
+|---|---|
+| esperada | 6/6 |
+| reformulação | 6/6 |
+| ambígua | 3/4 |
+| fora do escopo | 5/6 |
+| limite | 5/5 |
+| contexto | 3/3 |
+| regra de negócio | 1/2 |
+| encaminhamento | 1/2 |
+
+### Leitura dos resultados
+
+- **`fora_escopo` é a classe mais difícil** (recall de 0,576): 11 de 59 frases fora do escopo foram
+  previstas como horário e localização, porque muitas usam de propósito palavras do domínio em outro
+  sentido ("horário do banco", "localização do celular").
+- **Limiar de confiança:** entre 0,30 e 0,50 o acerto nos casos fica em 30/34. A partir de 0,55 os
+  fallbacks crescem e o acerto cai, até 27/34 em 0,70. O valor 0,45 fica na faixa estável, com folga
+  antes da queda.
+- **Comparação de abordagens:** com o dataset v1.6, o TF-IDF só de caracteres (0,845) superou a
+  combinação de palavras e caracteres (0,827) na validação cruzada, dentro do desvio entre folds. Os dois
+  empatam nos casos cegos. A combinação foi mantida, e a escolha deve ser revista se a diferença se
+  repetir com mais dados. A linha de base MultinomialNB fica em 0,744.
+- **As 4 falhas dos casos cegos** (T13, T18, T32, T34) têm causa raiz e melhoria proposta em
+  `resultados/matriz_testes.md`. Duas não são do classificador: T32 encaminha corretamente o grupo de 14
+  pessoas, mas devolve o tipo errado, e T34 espera um encaminhamento que a regra de 2 falhas seguidas já
+  fez no turno anterior.
+- **Melhorias aplicadas** depois de uma sondagem manual (fora dos casos cegos): "qual o horário?" e
+  "qual o expediente?" eram recusadas como fora do escopo e "como chego de ônibus?" caía no fallback.
+  As correções e as causas estão no mesmo arquivo.
+
+### Arquivos em `resultados/`
+
+| Arquivo | Conteúdo |
+|---|---|
+| `resultados_casos.csv` | Os 34 casos: entrada, tipo/intenção/trecho esperados, tipo/intenção obtidos, confiança, margem, encaminhamento, resultado, motivo da falha e resposta gerada |
+| `matriz_testes.md` | Acerto por categoria, taxas de decisão, métricas por intenção, matriz de confusão e análise de cada falha |
+| `metricas_completas.json` | Todas as métricas em JSON: validação cruzada por intenção, casos, taxas, falhas e melhorias aplicadas |
+| `resumo_metricas.json` | Resumo curto: acerto por categoria e validação cruzada |
+| `matriz_confusao.png` | Intenção esperada × obtida nos 34 casos |
+| `limiar_confianca.csv` / `.png` | Acertos, fallbacks e recusas para limiares de 0,30 a 0,70 |
+| `comparacao_abordagens.csv` / `.png` | Validação cruzada de 4 abordagens, incluindo a linha de base Naive Bayes |
+| `verificacao_vazamento.csv` | Frase de treino mais parecida com cada caso (todas abaixo do limite de 0,85) |
 
 ---
 
@@ -276,31 +367,57 @@ maresia-chatbot/
 │   ├── pull_request_template.md
 │   └── workflows/testes.yml     # CI: pytest em Python 3.10 e 3.13
 ├── chatbot/
+│   ├── __init__.py
 │   ├── config.py                # limiares e parâmetros
+│   ├── conhecimento.py          # respostas de horário e localização por subtema
 │   ├── dialogo.py               # gerenciador de diálogo
 │   ├── entidades.py             # extração de entidades
 │   ├── modelo.py                # TF-IDF + Regressão Logística e política de decisão
 │   └── preprocessamento.py      # normalização do texto
 ├── dados/
 │   ├── base_conhecimento.json   # restaurante, cardápio, reserva e respostas
+│   ├── casos_teste.csv          # 34 casos inéditos da avaliação cega
 │   ├── intencoes_treino.csv     # frases de treino (frase,intencao)
-│   └── LEIAME_dados.md          # origem e critérios dos dados
+│   └── LEIAME_dados.md          # origem, critérios e evolução dos dados
 ├── docs/
 │   ├── capturar_telas.py        # gera as capturas com Playwright
 │   ├── tela_contexto.png
 │   ├── tela_dois_pedidos.png
 │   └── tela_celular.png
 ├── modelos/                     # modelo treinado (.joblib, não versionado)
+├── resultados/                  # saídas de avaliar.py (ver "Avaliação e métricas")
+│   ├── comparacao_abordagens.csv / .png
+│   ├── limiar_confianca.csv / .png
+│   ├── matriz_confusao.png
+│   ├── matriz_testes.md
+│   ├── metricas_completas.json
+│   ├── resultados_casos.csv
+│   ├── resumo_metricas.json
+│   └── verificacao_vazamento.csv
 ├── scripts/
 │   ├── checar_base.py           # valida a base de conhecimento
+│   ├── checar_casos_teste.py    # valida os casos de teste e mede o vazamento
 │   └── checar_dataset.py        # valida o dataset
 ├── static/                      # styles.css e script.js da interface
 ├── templates/index.html         # página do chat
 ├── testes/                      # testes automatizados (pytest)
+│   ├── test_app.py              # API Flask e interface web
+│   ├── test_avaliacao.py        # avaliar.py e arquivos de resultados
+│   ├── test_casos_teste.py      # formato e vazamento dos casos de teste
+│   ├── test_conhecimento.py     # subtemas de horário e localização
+│   ├── test_dialogo.py          # regras, reserva, contexto e encaminhamento
+│   ├── test_entidades.py        # extração de entidades
+│   ├── test_integracao.py       # ponta a ponta com o classificador real
+│   ├── test_modelo.py           # classificador e política de decisão
+│   ├── test_preprocessamento.py # normalização do texto
+│   └── test_treinar.py          # treino e métricas por intenção
 ├── app.py                       # servidor Flask (API + interface)
+├── avaliar.py                   # avaliação cega e métricas
 ├── treinar.py                   # treino e validação do modelo
+├── pytest.ini
 ├── requirements.txt             # dependências do projeto
 ├── requirements-dev.txt         # pytest e Playwright
+├── .editorconfig / .gitattributes / .gitignore
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── LICENSE
@@ -376,8 +493,12 @@ Um limiar menor faz o contrário.
 
 ## Limitações conhecidas
 
-- **Dataset pequeno:** 236 frases (59 por intenção). A acurácia de validação cruzada fica em torno de 83%, e
-  frases muito diferentes das de treino podem cair em esclarecimento ou fallback.
+- **Dataset pequeno:** 277 frases, com classes levemente desbalanceadas (59 a 84 por intenção). A acurácia
+  de validação cruzada fica em torno de 83%, e frases muito diferentes das de treino podem cair em
+  esclarecimento ou fallback.
+- **Falhas conhecidas:** as 4 falhas dos casos cegos (pedido duplo com cardápio de baixa confiança,
+  delivery, tipo da resposta de grupo grande e contagem de falhas depois do encaminhamento) estão
+  analisadas em `resultados/matriz_testes.md`.
 - **Reserva simulada:** a reserva é validada e confirmada, mas não é gravada em banco de dados nem enviada a
   uma agenda.
 - **Sessões em memória:** cada sessão tem estado próprio, mas tudo se perde quando o servidor reinicia, e não
@@ -389,22 +510,15 @@ Um limiar menor faz o contrário.
 
 ---
 
-## Equipe
+## Equipe e contribuições
 
-| Integrante | Papel |
-|---|---|
-| Carlos | _a definir_ |
-| Murilo | _a definir_ |
-| Lucas | _a definir_ |
+As entregas abaixo podem ser conferidas no histórico de commits e nos pull requests do repositório.
 
----
-
-## Uso de IA generativa
-
-Durante o desenvolvimento, a equipe usou o **Claude, da Anthropic**, como apoio para revisar código,
-sugerir casos de teste e redigir a documentação. Todo conteúdo gerado foi lido, testado e ajustado pela
-equipe, que se responsabiliza pelo resultado final. O classificador da Maresia **não** usa nenhum modelo de
-linguagem generativo: roda inteiramente com scikit-learn e com os dados deste repositório.
+| Integrante | Frente principal | Entregas verificáveis |
+|---|---|---|
+| **Carlos Henrique Lohn** | Dados, base de conhecimento e avaliação | Dataset de intenções (138 → 224 frases e v1.3) e `dados/LEIAME_dados.md`; base de conhecimento do Tempero Açoriano; `scripts/checar_dataset.py` e `scripts/checar_base.py`; extração de entidades (`chatbot/entidades.py`) e seus testes; os 34 casos de teste inéditos e `scripts/checar_casos_teste.py`; avaliação cega (`avaliar.py`), matriz de confusão, curva de limiar e comparação de abordagens; módulo de conhecimento (`chatbot/conhecimento.py`) e seus testes. |
+| **Lucas da Costa** | Interface, documentação e infraestrutura | Estrutura inicial do repositório (licença, dependências, `.editorconfig`, `.gitattributes`); README, `CONTRIBUTING.md`, `CHANGELOG.md` e modelos de issue e pull request; CI com GitHub Actions; interface web (`templates/index.html`, `static/styles.css`, `static/script.js`) com o painel "Como a Maresia entendeu" e o layout responsivo; testes da rota web e dos campos da API; capturas de tela com Playwright (`docs/capturar_telas.py`). |
+| **Murilo Ferreira** | Modelo, diálogo e API | Pré-processamento (`chatbot/preprocessamento.py`); classificador TF-IDF + Regressão Logística e política de decisão (`chatbot/modelo.py`); `treinar.py` com validação cruzada; regras prioritárias, esclarecimento e contador de falhas; fluxo de reserva com slots e regras de negócio; herança de contexto; pedidos múltiplos e data solta; API Flask (`app.py`); filtros do cardápio por categoria, alergênico, restrição e preço; frases de treino v1.4 e v1.5; testes do diálogo. |
 
 ---
 

@@ -2,8 +2,8 @@
 
 Dataset de treino do classificador de intenções da **Maresia**, assistente virtual do restaurante
 fictício **Tempero Açoriano** (frutos do mar, Santo Antônio de Lisboa, Florianópolis/SC).
-Versão atual: **v1.5 — 265 frases** (`cardapio_alergenicos` 63, `reserva` 71,
-`horario_localizacao` 72, `fora_escopo` 59).
+Versão atual: **v1.6 — 277 frases** (`cardapio_alergenicos` 63, `reserva` 71,
+`horario_localizacao` 84, `fora_escopo` 59).
 
 ## Origem
 
@@ -52,6 +52,14 @@ Nenhuma frase do treino trata destes temas (nem nas palavras, nem no assunto):
 
 O script `scripts/checar_dataset.py` falha se algum desses temas aparecer no treino.
 
+**Ônibus na base (desde a v1.6).** "Ônibus" continua fora do **treino**, mas deixou de ser reservado na
+**base de conhecimento**. `restaurante.como_chegar.onibus` traz o roteiro de transporte público (TICEN →
+TISAN pela SC-401 e integração até o centrinho de Santo Antônio de Lisboa). Quem responde é uma regra do
+diálogo, e não o classificador: ela só vale quando a mensagem fala de ônibus **e** aponta para o
+restaurante ("como chego de ônibus?", "tem ônibus pra aí?"). Por isso o caso T22 ("qual linha de ônibus vai
+do TICEN até a UFSC?") continua sendo decidido pelo classificador e recusado como fora do escopo.
+`scripts/checar_base.py` não bloqueia mais "ônibus". Os demais temas reservados seguem bloqueados.
+
 ## Limpeza e validação
 
 - Duplicatas são comparadas **depois de normalizar**: minúsculas, sem acento, sem pontuação e com
@@ -73,7 +81,8 @@ O script `scripts/checar_dataset.py` falha se algum desses temas aparecer no tre
 | lote 3 — **v1.0** | 236 | 59 | 59 | 59 | 59 | +12 frases (3 por classe) para cobrir casos de borda restantes. |
 | v1.3 | 251 | 59 | 69 | 64 | 59 | +15 frases para corrigir lacunas de vocabulário apontadas pela avaliação cega (ver abaixo). |
 | v1.4 | 255 | 59 | 69 | 68 | 59 | +4 frases de `horario_localizacao` com "atendimento" (ver abaixo). |
-| **v1.5** | 265 | 63 | 71 | 72 | 59 | +10 frases para perguntas claras que caíam em `fora_escopo` (ver abaixo). |
+| v1.5 | 265 | 63 | 71 | 72 | 59 | +10 frases para perguntas claras que caíam em `fora_escopo` (ver abaixo). |
+| **v1.6** | 277 | 63 | 71 | 84 | 59 | +12 frases curtas de horário ("qual o horário?", "qual o expediente?") que eram recusadas (ver abaixo). |
 
 ### Evolução v1.0 → v1.3
 
@@ -127,6 +136,26 @@ verão") continuam em `fora_escopo`.
 **Efeito colateral.** A acurácia da validação cruzada (5 folds) ficou em **0,815**; na v1.4 era 0,835.
 Os números não são diretamente comparáveis (o conjunto mudou), e as classes ficaram mais desbalanceadas
 (`fora_escopo` com 59 contra 63 a 72 das outras).
+
+### Evolução v1.5 → v1.6
+
+**Motivo.** Testando o chatbot inteiro (e não só a consulta à base), a pergunta mais comum do domínio,
+"qual o horário?", era **recusada** como `fora_escopo` (0,59 contra 0,40 de `horario_localizacao`).
+"qual horário?", "qual é o horário?" e "qual o expediente?" tinham o mesmo problema. A causa eram as
+frases `fora_escopo` do tipo "qual o horário do banco / do cartório / do detran": sem o complemento, a
+pergunta curta ficava mais perto delas. Foram acrescentadas **12 frases curtas de `horario_localizacao`**
+("qual o horário?", "qual horario", "qual é o horário?", "qual o expediente?", "horário de
+funcionamento", "que horas abre?", "que horas fecha?" e variações). As frases de horário de outros lugares
+continuam no treino como `fora_escopo`.
+
+**Conferência.** `scripts/checar_dataset.py` sem erros. Em `scripts/checar_casos_teste.py`, a similaridade
+média ficou em **0,366** e a máxima em **0,665** (T24), abaixo do limite de 0,85. "qual o horário do banco
+hoje?" e "qual o horário de visita do hospital?" continuam em `fora_escopo`. Os testes de ponta a ponta de
+`testes/test_integracao.py` passam pelo classificador real.
+
+**Efeito colateral.** Validação cruzada (5 folds): acurácia **0,827 ± 0,053** e F1-macro **0,815**. O
+recall de `fora_escopo` caiu para 0,576, e as classes ficaram mais desbalanceadas (`horario_localizacao`
+com 84 contra 59 de `fora_escopo`). Os casos cegos continuam em 30/34.
 
 ## Casos de teste (`casos_teste.csv`)
 

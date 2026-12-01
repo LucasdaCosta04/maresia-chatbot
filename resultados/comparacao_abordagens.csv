@@ -1,5 +1,5 @@
 abordagem,acuracia_media,acuracia_desvio,f1_macro_media,f1_macro_desvio
-TF-IDF palavras + LR,0.8210,0.0681,0.8170,0.0720
-TF-IDF caracteres + LR,0.8250,0.0527,0.8118,0.0561
-TF-IDF palavras + caracteres + LR (atual),0.8529,0.0699,0.8440,0.0759
-TF-IDF palavras + MultinomialNB (linha de base),0.7573,0.0405,0.7440,0.0412
+TF-IDF palavras + LR,0.8017,0.0430,0.7858,0.0481
+TF-IDF caracteres + LR,0.8451,0.0531,0.8329,0.0527
+TF-IDF palavras + caracteres + LR (atual),0.8270,0.0533,0.8147,0.0538
+TF-IDF palavras + MultinomialNB (linha de base),0.7437,0.0412,0.6945,0.0489

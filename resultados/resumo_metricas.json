@@ -7,7 +7,7 @@
   "data_referencia": "2026-11-18T18:00:00-03:00",
   "dataset": {
     "arquivo": "intencoes_treino.csv",
-    "n_frases": 251
+    "n_frases": 277
   },
   "limiar_confianca": 0.45,
   "por_categoria": {
@@ -53,10 +53,10 @@
     }
   },
   "validacao_cruzada": {
-    "acuracia_desvio": 0.0699,
-    "acuracia_media": 0.8529,
-    "f1_macro_desvio": 0.0759,
-    "f1_macro_media": 0.844,
+    "acuracia_desvio": 0.0533,
+    "acuracia_media": 0.827,
+    "f1_macro_desvio": 0.0538,
+    "f1_macro_media": 0.8147,
     "folds": 5,
     "semente": 42
   }

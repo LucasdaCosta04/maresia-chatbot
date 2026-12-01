@@ -4,7 +4,9 @@ Verifica JSON valido em UTF-8, indentacao de 2 espacos, chaves sem acento,
 cardapio com exatamente 23 pratos e ids unicos, alergenicos citados nos
 pratos, coerencia dos booleanos, funcionamento (segunda fechada, horarios
 HH:MM), regras de reserva, intencoes e temas reservados (pix, pagamento,
-delivery, entrega, onibus). Imprime um resumo.
+delivery, entrega). Onibus nao e reservado na base: como_chegar.onibus
+orienta o transporte publico, mas o tema continua fora do treino
+(scripts/checar_dataset.py). Imprime um resumo.
 Retorna codigo de saida 1 se encontrar algum erro.
 
 Uso: python scripts/checar_base.py [caminho_do_json]
@@ -66,7 +68,6 @@ TEMAS_RESERVADOS = {
     "pagamento": r"pagamentos?",
     "delivery": r"delivery",
     "entrega": r"entreg\w*",
-    "onibus": r"onibus",
 }
 EMOJI_PERMITIDO = "\U0001F30A"  # 🌊
 FAIXAS_EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿]")
