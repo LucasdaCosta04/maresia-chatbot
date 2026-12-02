@@ -19,9 +19,21 @@ _NUMEROS = {
     "cinco": 5, "seis": 6, "sete": 7, "oito": 8, "nove": 9, "dez": 10,
     "onze": 11, "doze": 12, "treze": 13, "quatorze": 14, "catorze": 14,
     "quinze": 15, "dezesseis": 16, "dezessete": 17, "dezoito": 18,
-    "dezenove": 19, "vinte": 20,
+    "dezenove": 19, "vinte": 20, "trinta": 30,
 }
-_PALAVRAS_NUM = "|".join(sorted(_NUMEROS, key=len, reverse=True))
+# Compostos por extenso ("vinte e cinco", "trinta e um"): sem eles, "vinte e
+# cinco de dezembro" casava so "cinco de dezembro" (dia 5).
+_UNIDADES = {k: v for k, v in _NUMEROS.items() if v < 10}
+_NUMEROS.update({
+    f"{dezena} e {unidade}": base + valor
+    for dezena, base in (("vinte", 20), ("trinta", 30))
+    for unidade, valor in _UNIDADES.items()
+    if base + valor <= 31
+})
+# Do mais longo ao mais curto, para o composto vencer "vinte"/"cinco" sozinhos.
+_PALAVRAS_NUM = "|".join(
+    re.escape(p).replace(r"\ ", r"\s+") for p in sorted(_NUMEROS, key=len, reverse=True)
+)
 _N = rf"(?:\d{{1,2}}|{_PALAVRAS_NUM})"
 
 _DIAS_SEMANA = ["segunda", "terca", "quarta", "quinta", "sexta", "sabado", "domingo"]
@@ -135,6 +147,12 @@ _PARADAS_NOME = (
         "sem", "por", "favor", "obrigado", "obrigada", "pra", "para", "pro",
         "casal", "agora", "aniversario", "hora", "horas", "feira", "um", "uma",
         "amigos", "amigas", "grupo", "empresa", "galera", "turma", "ela", "ele",
+        # Determinantes e pronomes: "reserva para esse sabado" ou "mesa para
+        # uns 5" nao tem nome ("Esse", "Uns").
+        "esse", "este", "esses", "estes", "essas", "estas", "isso", "isto",
+        "aquele", "aquela", "uns", "umas", "alguns", "algumas", "meus", "minhas",
+        "nosso", "nossa", "nossos", "nossas", "seu", "sua", "seus", "suas",
+        "todos", "todas", "mais", "outro", "outra", "daqui", "quem", "ja", "so",
     }
 )
 
@@ -320,8 +338,8 @@ def _extrair_preco(texto: str) -> dict | None:
 
 
 def _numero(token: str) -> int:
-    """'4' ou 'quatro' -> 4."""
-    return int(token) if token.isdigit() else _NUMEROS[token]
+    """'4', 'quatro' ou 'vinte e cinco' -> 4, 4, 25."""
+    return int(token) if token.isdigit() else _NUMEROS[" ".join(token.split())]
 
 
 def _extrair_pessoas(texto: str) -> int | None:
