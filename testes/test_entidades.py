@@ -156,6 +156,10 @@ def test_horario_e_dia_nao_viram_pessoas():
     ("dia 20", "2026-11-20", "sexta"),
     ("dia 10", "2026-12-10", "quinta"),
     ("20 de dezembro", "2026-12-20", "domingo"),
+    ("vinte e cinco de dezembro", "2026-12-25", "sexta"),
+    ("trinta e um de dezembro", "2026-12-31", "quinta"),
+    ("trinta de novembro", "2026-11-30", "segunda"),
+    ("vinte e um de janeiro", "2027-01-21", "quinta"),
 ])
 def test_datas(texto, data, dia):
     r = extrair(texto)
@@ -164,6 +168,18 @@ def test_datas(texto, data, dia):
 
 def test_data_invalida():
     assert extrair("31/02")["data"] is None
+
+
+def test_composto_por_extenso_invalido_nao_vira_data():
+    assert extrair("trinta e um de novembro")["data"] is None
+
+
+@pytest.mark.parametrize("texto, esperado", [
+    ("vinte e cinco pessoas", 25),
+    ("mesa para vinte e duas pessoas", 22),
+])
+def test_pessoas_compostas_por_extenso(texto, esperado):
+    assert extrair(texto)["pessoas"] == esperado
 
 
 # --- horario e periodo -----------------------------------------------------
@@ -226,6 +242,12 @@ def test_nome(texto, esperado):
     "reserva pro jantar",
     "mesa pra 4",
     "reserva pra minha esposa e eu",
+    "quero reservar uma mesa para esse sábado",
+    "reserva para este domingo",
+    "reserva para umas 20h",
+    "mesa para uns 5",
+    "reserva para meus pais",
+    "reserva para nossa família",
 ])
 def test_nome_falso_positivo(texto):
     assert extrair(texto)["nome"] is None
